@@ -7,8 +7,12 @@ SHELL := /bin/bash
 
 DOCKER_USER ?= changeme
 TAG         ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
-APP_IMAGE   := $(DOCKER_USER)/booking-api
-GUARD_IMAGE := $(DOCKER_USER)/aiops-guardian
+# Empty = Docker Hub. Set to e.g. localhost:5000 to try `make push` against a local registry.
+REGISTRY    ?=
+APP_IMAGE   := $(if $(REGISTRY),$(REGISTRY)/)$(DOCKER_USER)/booking-api
+GUARD_IMAGE := $(if $(REGISTRY),$(REGISTRY)/)$(DOCKER_USER)/aiops-guardian
+# The guardian image joins `make images` / `make push` once guardian/Dockerfile exists.
+IMAGES      := $(APP_IMAGE) $(if $(wildcard guardian/Dockerfile),$(GUARD_IMAGE))
 # Docker Compose v2 plugin if present, else the standalone binary
 COMPOSE     ?= $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo docker-compose)
 DEV_COMPOSE := $(COMPOSE) -f docker-compose.dev.yml --env-file .env
@@ -23,7 +27,7 @@ endef
         dev-up dev-down \
         lint test ci-clean \
         train \
-        images push check-blocked \
+        images push check-docker-user check-blocked \
         deploy-booking deploy-guardian smoke \
         vault-forward \
         guardian-pause guardian-resume guardian-dry-run guardian-live \
@@ -83,11 +87,36 @@ ci-clean: .env ## Remove a CI build's containers and volumes (only when COMPOSE_
 train: ## Train and gate the ML model (commit 48)
 	$(call todo,48)
 
-images: ## Build app and guardian images tagged $(TAG) (commit 15)
-	$(call todo,15)
+images: check-docker-user ## Build app (and guardian) images tagged $(TAG) and latest
+	docker build -f app/Dockerfile \
+		--build-arg APP_VERSION=$(TAG) \
+		--label org.opencontainers.image.revision=$$(git rev-parse HEAD 2>/dev/null || echo unknown) \
+		--label org.opencontainers.image.source=https://github.com/Manav9547/AIOps-Guardian \
+		-t $(APP_IMAGE):$(TAG) -t $(APP_IMAGE):latest .
+ifneq ($(wildcard guardian/Dockerfile),)
+	docker build -f guardian/Dockerfile -t $(GUARD_IMAGE):$(TAG) -t $(GUARD_IMAGE):latest .
+endif
 
-push: ## Push images to Docker Hub (commit 15, creds from Vault in commit 25)
-	$(call todo,15)
+# With DOCKERHUB_TOKEN set (Jenkins), logs in to a throwaway DOCKER_CONFIG that is
+# deleted afterwards, so the token never stays on disk. Without it, uses your own
+# `docker login`. Credentials come from Vault instead of Jenkins in commit 25.
+push: check-docker-user ## Push $(TAG) and latest to Docker Hub (needs `docker login` or DOCKERHUB_TOKEN)
+	@set -eu; \
+	if [ -n "$${DOCKERHUB_TOKEN:-}" ]; then \
+		export DOCKER_CONFIG="$$(mktemp -d)"; \
+		trap 'rm -rf "$$DOCKER_CONFIG"' EXIT; \
+		printf '%s' "$$DOCKERHUB_TOKEN" | docker login $(REGISTRY) -u "$(DOCKER_USER)" --password-stdin; \
+	fi; \
+	for img in $(IMAGES); do \
+		echo "pushing $$img:$(TAG) and $$img:latest"; \
+		docker push "$$img:$(TAG)"; \
+		docker push "$$img:latest"; \
+	done
+
+check-docker-user:
+	@if [ "$(DOCKER_USER)" = changeme ] || [ -z "$(DOCKER_USER)" ]; then \
+		echo "Set DOCKER_USER to your Docker Hub username: make $(MAKECMDGOALS) DOCKER_USER=<user>" >&2; exit 1; \
+	fi
 
 check-blocked: ## Fail if $(TAG) is in booking/blocked-versions (commit 41)
 	$(call todo,41)
