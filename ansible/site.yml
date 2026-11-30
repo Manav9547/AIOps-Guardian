@@ -1,0 +1,15 @@
+# One command builds the local platform (run from the repository root):
+#
+#   ansible-playbook ansible/site.yml
+#
+# Smaller machine:  ansible-playbook ansible/site.yml -e minikube_memory_mb=4096
+# One role only:    ansible-playbook ansible/site.yml --tags minikube
+#
+# Later commits add the app (22), vault (23), elk (27) and monitoring (29) roles.
+- name: AIOps Guardian local platform
+  hosts: local
+  gather_facts: true
+
+  roles:
+    - role: minikube
+      tags: [minikube]

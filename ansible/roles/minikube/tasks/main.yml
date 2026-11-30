@@ -1,0 +1,150 @@
+# Commit 18: install pinned minikube, kubectl and helm, then start a Minikube
+# cluster (Docker driver) with the metrics-server addon, and wait until
+# `kubectl top nodes` works, which is what the HPA (commit 20) depends on.
+# Safe to run again: an existing, running cluster is left as it is.
+
+- name: Work out download names for this machine
+  ansible.builtin.set_fact:
+    minikube_os: "{{ ansible_system | lower }}"
+    minikube_arch: "{{ {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}[ansible_architecture] }}"
+    minikube_bin: "{{ minikube_bin_dir }}/minikube"
+    minikube_kubectl_bin: "{{ minikube_bin_dir }}/kubectl"
+    minikube_helm_bin: "{{ minikube_bin_dir }}/helm"
+
+# ---------------------------------------------------------------- preflight
+
+- name: Docker must be running and usable without sudo
+  ansible.builtin.command: docker info
+  register: docker_info
+  changed_when: false
+  failed_when: false
+
+- name: Stop if Docker is not usable
+  ansible.builtin.assert:
+    that: docker_info.rc == 0
+    fail_msg: >-
+      `docker info` failed: {{ docker_info.stderr | default('') | trim }}.
+      Start Docker and add yourself to the docker group
+      (sudo usermod -aG docker $USER, then log out and in again).
+
+- name: The machine must have room for the cluster
+  ansible.builtin.assert:
+    that:
+      - ansible_processor_vcpus | int >= minikube_cpus | int
+      - ansible_memtotal_mb | int >= minikube_memory_mb | int + 1024
+    fail_msg: >-
+      Minikube is set to {{ minikube_cpus }} CPUs and {{ minikube_memory_mb }} MB,
+      plus about 1 GB for everything else, but this machine has
+      {{ ansible_processor_vcpus }} CPUs and {{ ansible_memtotal_mb }} MB.
+      Give the machine (or VM) more, or start a smaller cluster, e.g.
+      ansible-playbook ansible/site.yml -e minikube_memory_mb=4096
+    quiet: true
+
+# ---------------------------------------------------------------- binaries
+
+- name: Create the tools and download cache directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ minikube_bin_dir }}"
+    - "{{ minikube_cache_dir }}"
+
+- name: Install minikube {{ minikube_version }}
+  ansible.builtin.get_url:
+    url: "https://github.com/kubernetes/minikube/releases/download/{{ minikube_version }}/minikube-{{ minikube_os }}-{{ minikube_arch }}"
+    checksum: "sha256:https://github.com/kubernetes/minikube/releases/download/{{ minikube_version }}/minikube-{{ minikube_os }}-{{ minikube_arch }}.sha256"
+    dest: "{{ minikube_bin }}"
+    mode: "0755"
+
+- name: Install kubectl {{ minikube_kubectl_version }}
+  ansible.builtin.get_url:
+    url: "https://dl.k8s.io/release/{{ minikube_kubectl_version }}/bin/{{ minikube_os }}/{{ minikube_arch }}/kubectl"
+    checksum: "sha256:https://dl.k8s.io/release/{{ minikube_kubectl_version }}/bin/{{ minikube_os }}/{{ minikube_arch }}/kubectl.sha256"
+    dest: "{{ minikube_kubectl_bin }}"
+    mode: "0755"
+
+- name: Download helm {{ minikube_helm_version }}
+  ansible.builtin.get_url:
+    url: "https://get.helm.sh/helm-{{ minikube_helm_version }}-{{ minikube_os }}-{{ minikube_arch }}.tar.gz"
+    checksum: "sha256:https://get.helm.sh/helm-{{ minikube_helm_version }}-{{ minikube_os }}-{{ minikube_arch }}.tar.gz.sha256sum"
+    dest: "{{ minikube_cache_dir }}/helm-{{ minikube_helm_version }}.tar.gz"
+    mode: "0644"
+
+- name: Unpack helm
+  ansible.builtin.unarchive:
+    src: "{{ minikube_cache_dir }}/helm-{{ minikube_helm_version }}.tar.gz"
+    dest: "{{ minikube_cache_dir }}"
+    remote_src: true
+    creates: "{{ minikube_cache_dir }}/{{ minikube_os }}-{{ minikube_arch }}/helm"
+
+- name: Install helm {{ minikube_helm_version }}
+  ansible.builtin.copy:
+    src: "{{ minikube_cache_dir }}/{{ minikube_os }}-{{ minikube_arch }}/helm"
+    dest: "{{ minikube_helm_bin }}"
+    remote_src: true
+    mode: "0755"
+
+# ---------------------------------------------------------------- cluster
+
+- name: Check whether the cluster is already running
+  ansible.builtin.command: "{{ minikube_bin }} status --profile {{ minikube_profile }}"
+  register: minikube_status
+  changed_when: false
+  failed_when: false
+
+- name: Start Minikube with the size and Kubernetes version from defaults
+  ansible.builtin.command: >-
+    {{ minikube_bin }} start
+    --profile {{ minikube_profile }}
+    --driver {{ minikube_driver }}
+    --cpus {{ minikube_cpus }}
+    --memory {{ minikube_memory_mb }}
+    --kubernetes-version {{ minikube_kubernetes_version }}
+    --wait all
+  when: minikube_status.rc != 0
+  register: minikube_start
+  changed_when: true
+
+- name: List the cluster's addons
+  ansible.builtin.command: "{{ minikube_bin }} addons list --profile {{ minikube_profile }} --output json"
+  register: minikube_addon_list
+  changed_when: false
+
+- name: Enable addons
+  ansible.builtin.command: "{{ minikube_bin }} addons enable {{ item }} --profile {{ minikube_profile }}"
+  loop: "{{ minikube_addons }}"
+  when: (minikube_addon_list.stdout | from_json)[item].Status != 'enabled'
+  changed_when: true
+
+- name: Wait for metrics-server to be ready
+  ansible.builtin.command: >-
+    {{ minikube_kubectl_bin }} --context {{ minikube_profile }} -n kube-system
+    rollout status deployment/metrics-server --timeout={{ minikube_metrics_timeout }}s
+  changed_when: false
+
+# metrics-server needs about a minute after starting before it has node data.
+- name: Wait until `kubectl top nodes` reports CPU and memory
+  ansible.builtin.command: "{{ minikube_kubectl_bin }} --context {{ minikube_profile }} top nodes"
+  register: top_nodes
+  until: top_nodes.rc == 0
+  retries: "{{ (minikube_metrics_timeout | int / 10) | int }}"
+  delay: 10
+  changed_when: false
+
+- name: Cluster is ready
+  ansible.builtin.debug:
+    msg: >-
+      {{ top_nodes.stdout_lines
+         + ([] if minikube_bin_dir in ansible_env.PATH.split(':') else
+            ['', minikube_bin_dir ~ ' is not on your PATH yet: log out and in again, or run',
+             'export PATH="' ~ minikube_bin_dir ~ ':$PATH"']) }}
+
+- name: Note when an existing cluster kept its old size
+  ansible.builtin.debug:
+    msg: >-
+      The cluster already existed, so it kept the CPUs and memory it was created
+      with. To resize it: minikube delete --profile {{ minikube_profile }}, then run
+      the playbook again.
+  when: minikube_status.rc != 0 and 'existing' in (minikube_start.stderr | default(''))
