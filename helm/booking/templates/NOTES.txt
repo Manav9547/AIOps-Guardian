@@ -1,0 +1,10 @@
+Booking API {{ .Values.image.repository }}:{{ .Values.image.tag }} in namespace {{ .Release.Namespace }}
+(deployed-at={{ .Values.deploy.at }}, deployed-by={{ .Values.deploy.by }})
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/booking-api
+{{- if eq .Values.service.type "NodePort" }}
+  curl http://$(minikube ip):{{ .Values.service.nodePort }}/health
+{{- end }}
+
+Admin token for /chaos and /admin:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "booking.secretName" . }} -o jsonpath='{.data.admin-token}' | base64 -d; echo

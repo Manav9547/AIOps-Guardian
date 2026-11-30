@@ -1,0 +1,10 @@
+apiVersion: v2
+name: booking
+description: >-
+  Booking API (FastAPI) and its Postgres, deployed to namespace `booking`.
+  The guardian has its own chart and release (helm/guardian), so a
+  `helm rollback booking` never touches the guardian.
+type: application
+version: 0.1.0
+# The real version is the image tag (12-char commit SHA), set per deploy.
+appVersion: "dev"
