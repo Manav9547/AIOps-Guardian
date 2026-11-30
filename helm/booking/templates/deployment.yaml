@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # Fixed name: the guardian, the HPA (commit 20) and the deploy stage
+  # (commit 21) all refer to deployment/booking-api.
+  name: booking-api
+  labels:
+    {{- include "booking.labels" . | nindent 4 }}
+    {{- include "booking.apiSelector" . | nindent 4 }}
+spec:
+  # Commit 20: stop setting replicas here once the HPA manages them,
+  # otherwise every helm upgrade would reset the HPA's choice.
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ .Values.rollingUpdate.maxUnavailable }}
+      maxSurge: {{ .Values.rollingUpdate.maxSurge }}
+  selector:
+    matchLabels:
+      {{- include "booking.apiSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "booking.apiSelector" . | nindent 8 }}
+      annotations:
+        # Deploy stamp (see values.yaml). Changing it rolls the pods, and
+        # `helm rollback` restores the old revision's stamp.
+        aiops/deployed-at: {{ .Values.deploy.at | toString | quote }}
+        aiops/deployed-by: {{ .Values.deploy.by | quote }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001        # the image's `app` user
+        runAsGroup: 10001
+      containers:
+        - name: booking-api     # guardian queries filter on container="booking-api"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: APP_VERSION
+              value: {{ .Values.image.tag | toString | quote }}
+            - name: POSTGRES_HOST
+              value: booking-postgres
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_DB
+              value: {{ .Values.postgres.database | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.postgres.user | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "booking.secretName" . }}
+                  key: db-password
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "booking.secretName" . }}
+                  key: admin-token
+            - name: SEARCH_SLOTS
+              value: {{ .Values.search.slots | toString | quote }}
+            - name: SEARCH_QUEUE_TIMEOUT
+              value: {{ .Values.search.queueTimeout | toString | quote }}
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ .Values.probes.preStopSleepSeconds }}"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]

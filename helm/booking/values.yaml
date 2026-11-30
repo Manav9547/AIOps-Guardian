@@ -1,0 +1,86 @@
+# Booking chart values (commit 19).
+#
+#   helm upgrade --install booking helm/booking -n booking --create-namespace \
+#     --set image.tag=<sha> --set deploy.at=$(date +%s) --set deploy.by=jenkins
+#
+# The Jenkins deploy stage (commit 21) sets image.repository, image.tag,
+# deploy.at, deploy.by and the live HPA floor.
+
+image:
+  # Local default: an image built or loaded into Minikube as booking-api:<tag>.
+  # The pipeline sets <dockerhub-user>/booking-api (Makefile APP_IMAGE).
+  repository: booking-api
+  tag: dev
+  pullPolicy: IfNotPresent
+
+# Fixed pod count until the HPA (commit 20) takes over replicas.
+replicaCount: 2
+
+# Deploy stamp, written on the pod template as aiops/deployed-at / -by.
+# The guardian reads "seconds since last deploy" from it. `helm rollback`
+# re-applies the old revision's stamp, so a rollback never looks like a new
+# deploy. "0" (epoch) means "unknown": the bad-release rule cannot fire.
+deploy:
+  at: "0"        # unix seconds, e.g. $(date +%s)
+  by: manual     # jenkins | manual | collector
+
+rollingUpdate:
+  maxUnavailable: 0   # never fewer ready pods than requested during a rollout
+  maxSurge: 1
+
+resources:
+  requests:
+    cpu: 200m          # HPA utilisation is measured against this (commit 20)
+    memory: 128Mi
+  limits:
+    cpu: "1"           # room for the cpu_hog child process (one core)
+    memory: 512Mi      # memory_leak (~400 KB/s) reaches this in ~20 min, then OOMKilled
+
+probes:
+  # GET /: up to 2 min to start (the app waits for Postgres before serving HTTP;
+  # a first install pulls the Postgres image). Liveness only starts after this
+  # passes, so a slow start is never mistaken for a hung pod and restarted.
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 24
+  readiness:           # GET /health: 200 only when the DB answers
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+  liveness:            # GET /: process alive, no DB, so a DB outage never restarts pods
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  # Seconds a stopping pod keeps serving after removal from the Service,
+  # so in-flight and just-routed requests finish (zero failed requests in rollouts).
+  preStopSleepSeconds: 5
+
+service:
+  type: NodePort       # reachable at http://$(minikube ip):30080
+  port: 80
+  nodePort: 30080
+
+search:
+  slots: 5             # per pod; resized live via PUT /admin/search-slots
+  queueTimeout: "2.0"
+
+postgres:
+  image: postgres:16
+  database: booking
+  user: booking
+  storage: 1Gi         # PVC from the StatefulSet; kept by `helm uninstall`
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+# Leave empty: generated once on first install, then reused on every upgrade
+# and rollback (and kept by `helm uninstall`, so it always matches the data
+# already on the Postgres volume). Commit 24 moves both into Vault.
+secrets:
+  dbPassword: ""
+  adminToken: ""
