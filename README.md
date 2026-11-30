@@ -91,3 +91,4 @@ Kubernetes namespaces: `booking` (app + Postgres), `guardian`, `monitoring`
   and move on.
 - **Guardian safety:** keep the guardian in dry-run unless you are
   deliberately testing its actions.
+
