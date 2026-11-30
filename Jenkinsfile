@@ -1,5 +1,6 @@
 // AIOps Guardian pipeline: checkout, lint, test (commit 14), build and push
-// the app image tagged with the commit SHA (commit 15).
+// the app image tagged with the commit SHA (commit 15), started automatically
+// by every push to main through a smee.io webhook (commit 16).
 //
 // Every stage calls a make target, so any stage can be run by hand when
 // debugging. Later commits add the remaining stages of the guide's pipeline:
@@ -18,6 +19,13 @@ pipeline {
         timeout(time: 20, unit: 'MINUTES')
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    // Commit 16: GitHub push -> smee.io -> this Jenkins' /github-webhook/
+    // (docs/setup-webhook.md). Registered on the job after its first build.
+    // Fallback if smee.io is blocked: replace with  pollSCM('* * * * *')
+    triggers {
+        githubPush()
     }
 
     environment {
