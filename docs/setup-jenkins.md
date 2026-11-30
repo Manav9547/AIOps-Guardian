@@ -4,8 +4,9 @@ How to install Jenkins and run the AIOps Guardian pipeline from a fresh
 machine. Following this page alone should give you a green build of `main`.
 
 The automatic trigger on every push (smee.io webhook) is in
-[setup-webhook.md](setup-webhook.md) (commit 16). Docker Hub credentials are
-added in commit 15.
+[setup-webhook.md](setup-webhook.md) (commit 16). The pipeline pushes images
+to Docker Hub, so add the `dockerhub` credential
+([section 10](#10-docker-hub-credentials)) before the first build.
 
 ## Contents
 
@@ -18,6 +19,7 @@ added in commit 15.
 7. [First build](#7-first-build)
 8. [How the pipeline runs](#8-how-the-pipeline-runs)
 9. [Troubleshooting](#9-troubleshooting)
+10. [Docker Hub credentials](#10-docker-hub-credentials)
 
 ## 1. Why a native install
 
@@ -208,6 +210,8 @@ your own machine (`make lint`, `make test`) to debug it.
 | Checkout | `checkout scm` | clones the commit being built |
 | Lint | `make lint` | ruff in the test image (rules in `ruff.toml`), no database |
 | Test | `make test` | pytest in the test image against a throwaway Postgres |
+| Build images | `make images TAG=<sha>` | builds `<user>/booking-api:<sha>` and `:latest` |
+| Push images | `make push TAG=<sha>` | pushes both tags to Docker Hub with the `dockerhub` credential |
 | *(always)* | `make ci-clean`, `cleanWs()` | removes this build's containers, volume and workspace |
 
 **CI never touches your dev stack.** The Jenkinsfile sets, for every build:
@@ -243,3 +247,54 @@ build number from the job page:
 ```bash
 COMPOSE_PROJECT_NAME=aiops-ci-<build number> make ci-clean
 ```
+
+## 10. Docker Hub credentials
+
+*Commit 15.* The **Build images** and **Push images** stages publish
+`<your Docker Hub user>/booking-api:<12-char commit SHA>` and `:latest`.
+For now the login lives in the Jenkins credential store; commit 25 moves it
+to Vault.
+
+1. **Docker Hub access token.** Sign in at <https://hub.docker.com> →
+   **Account settings → Personal access tokens → Generate new token**.
+   Description `jenkins-aiops`, access **Read & Write**. Copy the token: Docker
+   Hub shows it only once. Use the token, not your Docker Hub password.
+2. **Add it to Jenkins.** **Manage Jenkins → Credentials → System → Global
+   credentials (unrestricted) → Add Credentials**:
+
+   | Field | Value |
+   |---|---|
+   | Kind | Username with password |
+   | Scope | Global |
+   | Username | your Docker Hub username (lower case) |
+   | Password | the access token |
+   | ID | `dockerhub` (exactly: the Jenkinsfile looks it up by this ID) |
+   | Description | Docker Hub push token |
+
+3. **Build Now.** The log ends with lines like:
+   ```
+   Image tag: 6d3b123a1b2c
+   pushing ****/booking-api:6d3b123a1b2c and ****/booking-api:latest
+   Finished: SUCCESS
+   ```
+   Jenkins masks the username as `****` because it is part of the credential.
+4. **Check Docker Hub.** `https://hub.docker.com/r/<user>/booking-api/tags`
+   lists the SHA tag and `latest`.
+
+`make push` logs in with a temporary `DOCKER_CONFIG` folder that is deleted
+straight after the push, so the token is never saved in the `jenkins` user's
+`~/.docker/config.json`.
+
+**By hand.** The same targets work on your own machine after `docker login`:
+
+```bash
+make images DOCKER_USER=<user>
+make push   DOCKER_USER=<user>
+```
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `ERROR: Could not find credentials entry with ID 'dockerhub'` | Credential missing or named differently | Step 2, ID exactly `dockerhub` |
+| `unauthorized: incorrect username or password` | Password field holds the account password, or the token was revoked | New token (step 1), update the credential |
+| `denied: requested access to the resource is denied` | Token is **Read-only**, or the username has capitals | Token with **Read & Write**; lower-case username |
+| `Set DOCKER_USER to your Docker Hub username` | Ran `make images` / `make push` by hand without it | Add `DOCKER_USER=<user>` |
