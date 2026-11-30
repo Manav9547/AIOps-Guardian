@@ -273,11 +273,15 @@ to Vault.
 
 3. **Build Now.** The log ends with lines like:
    ```
-   Image tag: 6d3b123a1b2c
-   pushing ****/booking-api:6d3b123a1b2c and ****/booking-api:latest
+   Image tag: f6bc0e7968a3
+   Login Succeeded
+   pushing <user>/booking-api:f6bc0e7968a3 and <user>/booking-api:latest
+   f6bc0e7968a3: digest: sha256:... size: 1789
+   latest: digest: sha256:... size: 1789
    Finished: SUCCESS
    ```
-   Jenkins masks the username as `****` because it is part of the credential.
+   The token is masked in the log; the Docker Hub username is shown, since it
+   is part of the public image name anyway.
 4. **Check Docker Hub.** `https://hub.docker.com/r/<user>/booking-api/tags`
    lists the SHA tag and `latest`.
 

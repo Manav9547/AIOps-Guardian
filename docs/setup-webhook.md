@@ -36,44 +36,60 @@ admin) can add webhooks, so the owner adds one per member (step 3).
 
 ## 1. Create a smee channel
 
-Open <https://smee.new>. It redirects to a new channel such as
-`https://smee.io/AbC123xYz`. Keep that page open: it lists every event the
-channel receives, which helps with debugging. Note the URL; it is used in
-steps 2 and 3.
+Open <https://smee.io/new> in a browser, or from a terminal:
+
+```bash
+curl -s -o /dev/null -w '%{redirect_url}\n' https://smee.io/new
+# https://smee.io/AbC123xYz
+```
+
+Either way you get a new channel URL such as `https://smee.io/AbC123xYz`.
+Open it in a browser and keep the page open: it lists every event the channel
+receives, which helps with debugging. The URL is used in steps 2 and 3.
+(`https://smee.new` does the same but does not resolve on every network.)
 
 The URL is unguessable but not secret (anyone who has it can read the events
 sent to it). That is fine for this public repo. Do not post it publicly.
 
 ## 2. Run the smee client
 
-The client needs Node.js 20 or newer. Ubuntu 20.04/22.04's own `nodejs`
-package is too old, so use NodeSource:
+> **Use the target exactly as written below, with `/?relay=smee` at the end.**
+> smee-client 5.x drops a trailing slash from the target, so a plain
+> `.../github-webhook/` is forwarded to `.../github-webhook`. Jenkins answers that
+> with a redirect, and the forwarded push fails with **405**. Any query string
+> keeps the slash; `relay=smee` is ignored by Jenkins.
+
+### Option A: Docker container (recommended, no Node or sudo needed)
+
+```bash
+SMEE_URL=https://smee.io/AbC123xYz          # your channel
+docker run -d --name smee --restart unless-stopped --network host \
+  node:22-alpine npx -y smee-client@5.0.0 \
+  --url "$SMEE_URL" --target 'http://127.0.0.1:8080/github-webhook/?relay=smee'
+
+docker logs smee        # after ~20 s:
+# Forwarding https://smee.io/AbC123xYz to http://127.0.0.1:8080/github-webhook/?relay=smee
+# Connected https://smee.io/AbC123xYz
+```
+
+`--restart unless-stopped` brings it back after a reboot. `--network host`
+lets it reach Jenkins on `127.0.0.1` (Linux and WSL2). On Docker Desktop for
+macOS, drop `--network host` and use the target
+`http://host.docker.internal:8080/github-webhook/?relay=smee`.
+
+To change the channel: `docker rm -f smee`, then run the command again.
+
+### Option B: systemd service with Node installed
+
+Needs Node.js 20 or newer. Ubuntu 20.04/22.04's own `nodejs` package is too
+old, so use NodeSource:
 
 ```bash
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
-node --version                 # v22.x
-sudo npm install -g smee-client
+sudo npm install -g smee-client@5.0.0
 command -v smee                # /usr/bin/smee
-```
 
-macOS: `brew install node && npm install -g smee-client`.
-Windows: run the Linux steps inside the same WSL2 Ubuntu as Jenkins.
-
-**Try it in the foreground first** (replace the channel URL):
-
-```bash
-smee --url https://smee.io/AbC123xYz --target http://127.0.0.1:8080/github-webhook/
-# Forwarding https://smee.io/AbC123xYz to http://127.0.0.1:8080/github-webhook/
-# Connected https://smee.io/AbC123xYz
-```
-
-Stop it with Ctrl+C once the end-to-end test in step 5 works, then install it
-as a service.
-
-**Run it as a service** so it survives reboots (Linux and WSL2 with systemd):
-
-```bash
 SMEE_URL=https://smee.io/AbC123xYz          # your channel
 sudo tee /etc/systemd/system/smee.service > /dev/null <<EOF
 [Unit]
@@ -82,7 +98,7 @@ After=network-online.target jenkins.service
 Wants=network-online.target
 
 [Service]
-ExecStart=$(command -v smee) --url ${SMEE_URL} --target http://127.0.0.1:8080/github-webhook/
+ExecStart=$(command -v smee) --url ${SMEE_URL} --target http://127.0.0.1:8080/github-webhook/?relay=smee
 Restart=always
 RestartSec=5
 DynamicUser=yes
@@ -92,12 +108,24 @@ WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now smee
-systemctl is-active smee               # active
 journalctl -u smee -n 5 --no-pager     # "Connected https://smee.io/..."
 ```
 
-macOS has no systemd: keep it running in a terminal tab, or use
-`brew services` with a small launchd plist if you want it permanent.
+macOS without Docker: `brew install node && npm install -g smee-client@5.0.0`,
+then run the `smee` command in a terminal tab.
+
+### Check the relay before involving GitHub
+
+Send a harmless `ping` event to your own channel. It never starts a build:
+
+```bash
+curl -s -X POST "$SMEE_URL" -H 'Content-Type: application/json' \
+     -H 'X-GitHub-Event: ping' -d '{"zen":"relay test","hook_id":0}'
+docker logs smee | tail -1      # or: journalctl -u smee -n 1
+# POST http://127.0.0.1:8080/github-webhook/?relay=smee - 200
+```
+
+`200` means smee.io, the client and Jenkins are all connected.
 
 ## 3. Add the webhook on GitHub (repo owner)
 
@@ -140,7 +168,7 @@ then watch:
 1. **GitHub** → Settings → Webhooks → your webhook → **Recent Deliveries**: a
    `push` event with response **200**.
 2. **smee page**: the same `push` event.
-3. `journalctl -u smee -f` (or the foreground client): `POST http://127.0.0.1:8080/github-webhook/ - 200`.
+3. `docker logs -f smee` (or `journalctl -u smee -f`): `POST http://127.0.0.1:8080/github-webhook/?relay=smee - 200`.
 4. **Jenkins** → job → **GitHub Hook Log**: `Changes found`, and a new build
    starts within a few seconds, with **Started by GitHub push by &lt;user&gt;**
    at the top of its Console Output.
@@ -153,12 +181,13 @@ change and checks that the new image tag is on Docker Hub within about 5 minutes
 | Symptom | Cause | Fix |
 |---|---|---|
 | Recent Deliveries shows an error, smee page empty | Wrong Payload URL | Copy the channel URL again from the smee page |
-| Event on the smee page, nothing in Jenkins | smee client not running or wrong target | `systemctl status smee`; target must end in `/github-webhook/` (with the trailing slash) |
+| Event on the smee page, nothing in Jenkins | smee client not running or wrong target | `docker ps --filter name=smee` (or `systemctl status smee`); target must be `.../github-webhook/?relay=smee` |
+| smee log shows `POST http://127.0.0.1:8080/github-webhook - 405` | Trailing slash dropped by smee-client 5.x | Use the target `http://127.0.0.1:8080/github-webhook/?relay=smee` (step 2) |
 | smee log shows `403` or `404` from Jenkins | GitHub plugin missing, or Jenkins on another port | Install the **GitHub** plugin; use the real port in `--target` |
 | smee log shows `200`, but no build starts | Job has not built since the trigger was added, or the repo URL does not match | Step 4: Build Now once; check the Repository URL |
 | GitHub Hook Log says `No changes` | The pushed commit is not on `main` (PR branch) | Expected: only `main` builds. Merging the PR builds |
 | `smee: command not found` in the service | npm installed it elsewhere | `command -v smee`, put that path in `ExecStart`, then `sudo systemctl daemon-reload && sudo systemctl restart smee` |
-| `SyntaxError` or `Unsupported engine` from smee | Node too old | Step 2: Node 20+ from NodeSource |
+| `SyntaxError` or `Unsupported engine` from smee | Node too old (option B) | Node 20+ from NodeSource, or use option A |
 | Client keeps reconnecting / cannot reach smee.io | Network blocks smee.io (e.g. campus firewall) | Use the fallback below |
 
 ## Fallback: poll every minute
