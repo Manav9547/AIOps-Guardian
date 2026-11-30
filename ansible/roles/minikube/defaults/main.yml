@@ -1,0 +1,22 @@
+# Pinned versions (README "Pinned versions" table)
+minikube_version: v1.34.0
+minikube_kubernetes_version: v1.31.0
+minikube_kubectl_version: v1.31.0
+minikube_helm_version: v3.16.4
+
+# Cluster size from the implementation guide (commit 18).
+# Override on a smaller machine: -e minikube_memory_mb=4096
+minikube_profile: minikube
+minikube_driver: docker
+minikube_cpus: 4
+minikube_memory_mb: 8192
+minikube_addons:
+  - metrics-server
+
+# Binaries go to the user's own bin directory, so no sudo is needed.
+# It must be on PATH (Ubuntu adds ~/.local/bin once it exists, after a re-login).
+minikube_bin_dir: "{{ ansible_env.HOME }}/.local/bin"
+minikube_cache_dir: "{{ ansible_env.HOME }}/.cache/aiops-guardian"
+
+# Seconds to wait for metrics-server to report node CPU/memory.
+minikube_metrics_timeout: 180
