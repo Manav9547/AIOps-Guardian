@@ -13,8 +13,21 @@ image:
   tag: dev
   pullPolicy: IfNotPresent
 
-# Fixed pod count until the HPA (commit 20) takes over replicas.
+# Fixed pod count, used only when hpa.enabled is false.
 replicaCount: 2
+
+# CPU autoscaling (commit 20). The HPA owns the pod count: the Deployment does
+# not set replicas while this is enabled, so a helm upgrade never resets it.
+hpa:
+  enabled: true
+  # The floor. The guardian raises it during overload; the deploy stage
+  # (commit 21) passes the live value back here so a deploy keeps it.
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilization: 60    # % of resources.requests.cpu (200m), i.e. 120m per pod
+  # Kubernetes defaults: scale up at once, scale down after 5 min of low CPU.
+  # Set e.g. scaleDown.stabilizationWindowSeconds here to tune.
+  behavior: {}
 
 # Deploy stamp, written on the pod template as aiops/deployed-at / -by.
 # The guardian reads "seconds since last deploy" from it. `helm rollback`

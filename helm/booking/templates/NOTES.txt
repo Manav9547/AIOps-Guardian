@@ -2,6 +2,9 @@ Booking API {{ .Values.image.repository }}:{{ .Values.image.tag }} in namespace 
 (deployed-at={{ .Values.deploy.at }}, deployed-by={{ .Values.deploy.by }})
 
   kubectl -n {{ .Release.Namespace }} rollout status deployment/booking-api
+{{- if .Values.hpa.enabled }}
+  kubectl -n {{ .Release.Namespace }} get hpa booking-api     # floor {{ .Values.hpa.minReplicas }}, max {{ .Values.hpa.maxReplicas }}, target {{ .Values.hpa.targetCPUUtilization }}% CPU
+{{- end }}
 {{- if eq .Values.service.type "NodePort" }}
   curl http://$(minikube ip):{{ .Values.service.nodePort }}/health
 {{- end }}

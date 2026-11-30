@@ -1,0 +1,45 @@
+{{- /*
+Commit 20: CPU autoscaling for the booking API.
+
+minReplicas is the "floor". The guardian raises it during overload by patching
+this object (commit 36), and the deploy stage (commit 21) reads the live value
+and passes it back as hpa.minReplicas, so a Jenkins deploy never resets it:
+
+  kubectl -n booking get hpa booking-api -o jsonpath='{.spec.minReplicas}'
+
+Utilisation is measured against the container's CPU request
+(resources.requests.cpu), from metrics-server.
+*/ -}}
+{{- if .Values.hpa.enabled }}
+{{- $min := int .Values.hpa.minReplicas -}}
+{{- $max := int .Values.hpa.maxReplicas -}}
+{{- if or (lt $min 1) (gt $min $max) }}
+{{- fail (printf "hpa.minReplicas (%d) must be between 1 and hpa.maxReplicas (%d)" $min $max) }}
+{{- end }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  # Fixed name, like deployment/booking-api: the guardian and the deploy stage use it.
+  name: booking-api
+  labels:
+    {{- include "booking.labels" . | nindent 4 }}
+    app.kubernetes.io/name: booking-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: booking-api
+  minReplicas: {{ $min }}
+  maxReplicas: {{ $max }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.hpa.targetCPUUtilization }}
+  {{- with .Values.hpa.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
