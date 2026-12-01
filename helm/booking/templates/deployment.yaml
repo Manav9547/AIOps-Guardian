@@ -8,9 +8,11 @@ metadata:
     {{- include "booking.labels" . | nindent 4 }}
     {{- include "booking.apiSelector" . | nindent 4 }}
 spec:
-  # Commit 20: stop setting replicas here once the HPA manages them,
-  # otherwise every helm upgrade would reset the HPA's choice.
+  # With the HPA on (commit 20) replicas is left out, so a helm upgrade never
+  # resets the pod count the HPA chose.
+  {{- if not .Values.hpa.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   revisionHistoryLimit: 10
   strategy:
     type: RollingUpdate
