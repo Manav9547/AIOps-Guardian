@@ -1,14 +1,16 @@
 // AIOps Guardian pipeline: checkout, lint, test (commit 14), build and push
 // the app image tagged with the commit SHA (commit 15), started automatically
-// by every push to main through a smee.io webhook (commit 16).
+// by every push to main through a smee.io webhook (commit 16), and deployed to
+// Minikube with helm, keeping the live HPA floor (commit 21).
 //
 // Every stage calls a make target, so any stage can be run by hand when
 // debugging. Later commits add the remaining stages of the guide's pipeline:
 //   Train model (48) · creds from Vault instead of Jenkins (25)
-//   Blocked tag? (41) · Deploy booking (21) · Deploy guardian (39) · Smoke test (32)
+//   Blocked tag? (41) · Deploy guardian (39) · Smoke test (32)
 //
-// Needs one Jenkins credential (docs/setup-jenkins.md, section 10):
-//   id `dockerhub`, Username with password = Docker Hub username + access token.
+// Needs (docs/setup-jenkins.md):
+//   section 10: Jenkins credential id `dockerhub` (Docker Hub username + access token)
+//   section 11: kubectl, helm and a Minikube kubeconfig for the jenkins user
 
 pipeline {
     agent any
@@ -80,6 +82,20 @@ pipeline {
                                                   usernameVariable: 'DOCKER_USER',
                                                   passwordVariable: 'DOCKERHUB_TOKEN')]) {
                     sh 'make push TAG=$TAG'
+                }
+            }
+        }
+
+        stage('Deploy booking') {
+            steps {
+                // helm upgrade to the image just pushed, handing back the HPA's live
+                // floor so a deploy never undoes the guardian, then GET /health:
+                // anything but 200 fails the build. Needs cluster access for the
+                // jenkins user (docs/setup-jenkins.md, section 11).
+                withCredentials([usernamePassword(credentialsId: 'dockerhub',
+                                                  usernameVariable: 'DOCKER_USER',
+                                                  passwordVariable: 'UNUSED')]) {
+                    sh 'make deploy-booking TAG=$TAG DEPLOY_BY=jenkins'
                 }
             }
         }

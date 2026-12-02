@@ -18,6 +18,14 @@ COMPOSE     ?= $(shell docker compose version >/dev/null 2>&1 && echo "docker co
 DEV_COMPOSE := $(COMPOSE) -f docker-compose.dev.yml --env-file .env
 # Python code ruff checks; guardian/ and ml/ join automatically once they exist.
 LINT_PATHS  := app $(wildcard guardian ml)
+# Deploys (commit 21). DEFAULT_FLOOR is the HPA floor on a first install (matches
+# helm/booking values); the pipeline passes DEPLOY_BY=jenkins.
+KUBECTL        ?= kubectl
+HELM           ?= helm
+NAMESPACE      := booking
+DEFAULT_FLOOR  := 2
+DEPLOY_BY      ?= manual
+DEPLOY_TIMEOUT ?= 5m
 
 define todo
 	@echo "make $@: not implemented yet (added in commit $(1))" >&2; exit 1
@@ -28,7 +36,7 @@ endef
         lint test ci-clean \
         train \
         images push check-docker-user check-blocked \
-        deploy-booking deploy-guardian smoke \
+        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke \
         vault-forward \
         guardian-pause guardian-resume guardian-dry-run guardian-live \
         demo-reset
@@ -123,8 +131,52 @@ check-blocked: ## Fail if $(TAG) is in booking/blocked-versions (commit 41)
 
 ##@ Deploy
 
-deploy-booking: ## helm upgrade booking, keeping the live HPA floor (commit 21)
-	$(call todo,21)
+# Commit 21. The floor is the HPA's live minReplicas: the guardian raises it under
+# overload, and a deploy must hand it back to helm or the upgrade would reset it.
+# Only "HPA not found" (first install) falls back to the default; any other error
+# stops the deploy rather than silently undoing the guardian's floor.
+deploy-booking: check-docker-user ## helm upgrade booking to $(TAG), keeping the live HPA floor; fails unless /health is 200
+	@set -euo pipefail; \
+	if floor=$$($(KUBECTL) -n $(NAMESPACE) get hpa booking-api -o jsonpath='{.spec.minReplicas}' 2>&1); then :; \
+	elif grep -q NotFound <<<"$$floor"; then floor=$(DEFAULT_FLOOR); \
+	else echo "deploy-booking: cannot read the HPA floor, not deploying: $$floor" >&2; exit 1; fi; \
+	echo "deploy-booking: $(APP_IMAGE):$(TAG), HPA floor $$floor, by $(DEPLOY_BY)"; \
+	$(HELM) upgrade --install booking helm/booking -n $(NAMESPACE) --create-namespace \
+		--set image.repository=$(APP_IMAGE) \
+		--set-string image.tag=$(TAG) \
+		--set hpa.minReplicas=$$floor \
+		--set-string deploy.at=$$(date +%s) \
+		--set-string deploy.by=$(DEPLOY_BY) \
+		--wait --timeout $(DEPLOY_TIMEOUT)
+	@$(MAKE) --no-print-directory booking-health
+
+# Goes through the Kubernetes API's service proxy, so it needs no port-forward,
+# NodePort or minikube binary: only the kubeconfig the deploy already uses.
+booking-health: ## GET /health of the booking-api Service in the cluster; fails unless 200
+	@for i in 1 2 3 4 5; do \
+		if body=$$($(KUBECTL) -n $(NAMESPACE) get --raw \
+			"/api/v1/namespaces/$(NAMESPACE)/services/booking-api:http/proxy/health" 2>&1); then \
+			echo "booking-health: $$body"; exit 0; \
+		fi; \
+		echo "booking-health: attempt $$i/5 failed: $$body" >&2; sleep 3; \
+	done; \
+	echo "booking-health: /health is not 200 after the deploy" >&2; exit 1
+
+# One-time setup on Linux, where Jenkins runs as its own `jenkins` user: give it
+# kubectl, helm and a copy of this machine's Minikube kubeconfig (certificates
+# embedded). Run again after `minikube delete`, which creates new certificates.
+jenkins-kube-access: ## (sudo) let the jenkins user run kubectl/helm against this Minikube
+	@set -euo pipefail; \
+	home=$$(getent passwd jenkins | cut -d: -f6); \
+	[ -n "$$home" ] || { echo "no jenkins user on this machine" >&2; exit 1; }; \
+	tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	$(KUBECTL) config view --flatten --minify --context minikube > "$$tmp"; \
+	sudo install -d -o jenkins -g jenkins -m 700 "$$home/.kube"; \
+	sudo install -o jenkins -g jenkins -m 600 "$$tmp" "$$home/.kube/config"; \
+	sudo install -m 755 "$$(command -v $(KUBECTL))" "$$(command -v $(HELM))" /usr/local/bin/; \
+	echo "check as the jenkins user:"; \
+	sudo -u jenkins -H kubectl get nodes; \
+	sudo -u jenkins -H helm list -n $(NAMESPACE)
 
 deploy-guardian: ## helm upgrade the separate guardian release (commit 39)
 	$(call todo,39)
