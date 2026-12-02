@@ -20,6 +20,7 @@ to Docker Hub, so add the `dockerhub` credential
 8. [How the pipeline runs](#8-how-the-pipeline-runs)
 9. [Troubleshooting](#9-troubleshooting)
 10. [Docker Hub credentials](#10-docker-hub-credentials)
+11. [Cluster access for deploys](#11-cluster-access-for-deploys)
 
 ## 1. Why a native install
 
@@ -302,3 +303,77 @@ make push   DOCKER_USER=<user>
 | `unauthorized: incorrect username or password` | Password field holds the account password, or the token was revoked | New token (step 1), update the credential |
 | `denied: requested access to the resource is denied` | Token is **Read-only**, or the username has capitals | Token with **Read & Write**; lower-case username |
 | `Set DOCKER_USER to your Docker Hub username` | Ran `make images` / `make push` by hand without it | Add `DOCKER_USER=<user>` |
+
+## 11. Cluster access for deploys
+
+*Commit 21.* The **Deploy booking** stage runs `make deploy-booking`, which:
+
+1. reads the HPA's live floor (`kubectl -n booking get hpa booking-api`): the
+   guardian may have raised it, and a deploy must not reset it;
+2. runs `helm upgrade --install booking helm/booking` with the image just
+   pushed (`<dockerhub user>/booking-api:<12-char SHA>`), that floor, and a new
+   deploy stamp (`deploy.at` = now, `deploy.by` = `jenkins`), and waits up to
+   5 min for the rollout;
+3. calls `GET /health` on the `booking-api` Service through the Kubernetes API.
+   Anything but 200 fails the build.
+
+So the user Jenkins runs as needs `kubectl`, `helm` and a kubeconfig for the
+Minikube cluster. Start the cluster first (`ansible-playbook ansible/site.yml`).
+
+### Linux (Jenkins runs as the `jenkins` user)
+
+The cluster, `kubectl` and `helm` belong to your own user, and the `jenkins`
+user cannot see any of them. One command fixes that. Run it as yourself, from
+the repository root:
+
+```bash
+make jenkins-kube-access
+```
+
+It asks for your sudo password, then:
+
+- copies `kubectl` and `helm` (the pinned versions in `~/.local/bin`) to
+  `/usr/local/bin`, which is on the Jenkins service's `PATH`;
+- writes `/var/lib/jenkins/.kube/config` (mode 600, owner `jenkins`): your
+  Minikube kubeconfig with the certificates embedded, so it does not depend on
+  files in your home folder;
+- checks the result as the `jenkins` user (`kubectl get nodes`, `helm list`).
+
+**Run it again after `minikube delete`.** A new cluster has new certificates,
+and the old copy stops working (`x509: certificate signed by unknown authority`).
+A plain `minikube stop` / `minikube start` keeps the certificates.
+
+### macOS
+
+Jenkins from Homebrew runs as your own user, so it already uses your
+`~/.kube/config`. Make sure Jenkins' `PATH` includes the folder with `kubectl`
+and `helm` (see "docker: not found" in [Troubleshooting](#9-troubleshooting)),
+and add `~/.local/bin` there if the playbook installed them in that folder.
+
+### Check
+
+```bash
+sudo -u jenkins -H kubectl -n booking get hpa booking-api     # Linux
+sudo -u jenkins -H helm list -n booking
+```
+
+Then push to `main` (or **Build Now**). The build ends with:
+
+```
+deploy-booking: <user>/booking-api:<sha>, HPA floor 2, by jenkins
+Release "booking" has been upgraded. Happy Helming!
+booking-health: {"status":"ok","db":"ok"}
+Finished: SUCCESS
+```
+
+Run by hand, the same target deploys an image that is already on Docker Hub:
+`make deploy-booking DOCKER_USER=<user> TAG=<sha>` (stamped `deploy.by=manual`).
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `kubectl: not found` / `helm: not found` | Not on the Jenkins service's `PATH` | `make jenkins-kube-access` |
+| `deploy-booking: cannot read the HPA floor, not deploying: ... connection refused` | Minikube is stopped, or the jenkins kubeconfig is missing | `minikube start`; `make jenkins-kube-access` |
+| `x509: certificate signed by unknown authority` | Cluster recreated since the kubeconfig was copied | `make jenkins-kube-access` again |
+| `Error: UPGRADE FAILED: context deadline exceeded` | New pods never became Ready within 5 min: image not on Docker Hub (`ErrImagePull`), or failing `/health` | `kubectl -n booking get pods`, `kubectl -n booking describe pod <new pod>`. The old pods keep serving (`maxUnavailable: 0`) |
+| `booking-health: /health is not 200 after the deploy` | Pods up but the DB is not answering, or no ready endpoints | `kubectl -n booking get pods`; `kubectl -n booking logs deploy/booking-api` |
+| `ErrImagePull ... pull access denied` | Docker Hub repository is private | Make `booking-api` public on Docker Hub, or add an image pull secret |
