@@ -14,21 +14,21 @@ at all, every admin call is refused, so a misconfigured pod is never open.
 
 from __future__ import annotations
 
-import os
 import secrets
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from app import cache, faults
+from app import cache, faults, vault
 from app.admission import search_limiter
 
 MAX_SEARCH_SLOTS = 100
 
 
 def _admin_token() -> str:
-    # Read per request: tests can set it, and commit 24 adds the Vault file here.
-    return os.getenv("ADMIN_TOKEN", "")
+    # Read per request, so tests can set it: the Vault Agent file in the
+    # cluster (/vault/secrets/admin), else ADMIN_TOKEN (compose, tests).
+    return vault.admin_token()
 
 
 def require_admin(authorization: str | None = Header(default=None)) -> None:

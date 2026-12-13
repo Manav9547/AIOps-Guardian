@@ -14,9 +14,10 @@ vault_dockerhub_token: "{{ lookup('env', 'DOCKERHUB_TOKEN') }}"
 
 # Kubernetes auth role "booking" (Vault Agent in the booking pods, commit 24):
 # which service accounts in namespace booking may read secret/booking/*.
+# Only the API pods' own account: Postgres (service account `default`) reads
+# its password from the booking-secrets Kubernetes Secret, not from Vault.
 vault_booking_service_accounts:
   - booking-api
-  - default          # the chart's pods use it until commit 24 adds booking-api
 vault_booking_token_ttl: 1h
 
 # Jenkins AppRole (commit 25): read-only on secret/jenkins/*.

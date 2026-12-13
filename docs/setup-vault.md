@@ -24,7 +24,7 @@ not stored in your shell history if you type it as `read -rs DOCKERHUB_TOKEN; ex
 | `secret/jenkins/dockerhub` | `username`, `token` | Jenkins push stage (commit 25) |
 | Policy `booking` | read `secret/data/booking/*` | |
 | Policy `jenkins` | read `secret/data/jenkins/*` | |
-| Kubernetes auth, role `booking` | service accounts `booking-api` and `default` in namespace `booking` → policy `booking` | Vault Agent (commit 24) |
+| Kubernetes auth, role `booking` | service account `booking-api` in namespace `booking` → policy `booking` | Vault Agent in the API pods (commit 24) |
 | AppRole `jenkins` | → policy `jenkins`, tokens live 20 min | Jenkins (commit 25) |
 
 Every policy is read-only. The role checks on each run that the Jenkins
@@ -54,6 +54,65 @@ V vault auth list                            # approle/, kubernetes/, token/
 V vault read auth/kubernetes/role/booking
 V vault read auth/approle/role/jenkins
 ```
+
+## How the booking pods get their secrets (commit 24)
+
+The booking chart (`vault.enabled: true`, the default) adds Vault Agent to each
+API pod as an **init container** (`vault-agent-init`):
+
+1. It logs in to Vault with the pod's service account `booking-api`, through
+   the Kubernetes auth role `booking` (no token is stored anywhere).
+2. It reads `secret/booking/db` and `secret/booking/admin` and writes them as
+   JSON to a shared in-memory volume:
+   ```
+   /vault/secrets/db     {"password": "...", "username": "booking"}
+   /vault/secrets/admin  {"token": "..."}
+   ```
+3. It exits, and the app starts. `app/vault.py` reads those files. Without them
+   (docker compose, tests) it falls back to `POSTGRES_PASSWORD` / `ADMIN_TOKEN`.
+
+So the API pods have **no secret in Git, in their environment variables or in
+the pod spec**. It is an init container only (`agent-pre-populate-only`),
+because these secrets never change and a long-running sidecar would add its
+CPU request to every pod, which would skew the HPA's CPU percentage.
+
+Postgres is the one exception: it still reads its password from the
+`booking-secrets` Kubernetes Secret. That keeps the database able to start
+while a restarted dev-mode Vault is still empty, and that Secret is the seed
+Vault is filled from anyway.
+
+### Checks ("done when" for commit 24)
+
+```bash
+P=$(kubectl -n booking get pods -l app.kubernetes.io/name=booking-api -o jsonpath='{.items[0].metadata.name}')
+kubectl -n booking get pod $P -o jsonpath='{.spec.serviceAccountName} {.spec.initContainers[*].name}{"\n"}'
+#   booking-api vault-agent-init
+kubectl -n booking exec $P -c booking-api -- ls /vault/secrets            # admin  db
+kubectl -n booking exec $P -c booking-api -- sh -c 'env | grep -ciE "password|admin_token"'   # 0
+kubectl -n booking logs $P -c booking-api | grep 'credentials from'       # ... (credentials from vault)
+```
+
+The admin token for `/chaos` and `/admin` is now Vault's:
+
+```bash
+V() { kubectl -n vault exec vault-0 -c vault -- sh -c "VAULT_TOKEN=\$VAULT_DEV_ROOT_TOKEN_ID $*"; }
+V vault kv get -mount=secret -field=token booking/admin
+```
+
+### When Vault has restarted
+
+Pods that are already running keep their files and carry on. **New** API pods
+(a deploy, an HPA scale-up, a restart) wait in `Init:0/1` until Vault is
+seeded again, because `vault-agent-init` cannot read the secrets. Run the
+playbook (`ansible-playbook ansible/site.yml --tags vault`), and the waiting pods
+start by themselves.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| API pods stuck in `Init:0/1` | Vault restarted and is empty (dev mode) | `ansible-playbook ansible/site.yml --tags vault` |
+| `kubectl -n booking logs <pod> -c vault-agent-init` shows `permission denied` or `service account name not authorized` | Pod not using service account `booking-api`, or the role was not applied | Check `serviceAccountName`; run the vault role again |
+| No `vault-agent-init` in the pod at all | Injector not running, or the pod was created before it was | `kubectl -n vault get pods` (injector must be `1/1`), then `kubectl -n booking rollout restart deploy/booking-api` |
+| App log: `secret file /vault/secrets/db is not valid JSON` | Vault template annotation changed | Check the `agent-inject-template-*` annotations in `helm/booking/templates/deployment.yaml` |
 
 ## Jenkins AppRole ids (commit 25)
 

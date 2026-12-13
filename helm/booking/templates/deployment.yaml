@@ -31,8 +31,28 @@ spec:
         # `helm rollback` restores the old revision's stamp.
         aiops/deployed-at: {{ .Values.deploy.at | toString | quote }}
         aiops/deployed-by: {{ .Values.deploy.by | quote }}
+        {{- with .Values.vault }}
+        {{- if .enabled }}
+        # Vault Agent (commit 24): an init container writes /vault/secrets/db and
+        # /vault/secrets/admin as JSON before the app starts (see values.yaml).
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/agent-pre-populate-only: "true"
+        vault.hashicorp.com/role: {{ .role | quote }}
+        vault.hashicorp.com/agent-inject-secret-db: {{ .dbPath | quote }}
+        vault.hashicorp.com/agent-inject-template-db: {{ printf "{{- with secret %q -}}{{ .Data.data | toJSON }}{{- end }}" .dbPath | quote }}
+        vault.hashicorp.com/agent-inject-secret-admin: {{ .adminPath | quote }}
+        vault.hashicorp.com/agent-inject-template-admin: {{ printf "{{- with secret %q -}}{{ .Data.data | toJSON }}{{- end }}" .adminPath | quote }}
+        vault.hashicorp.com/agent-requests-cpu: {{ .agentResources.requestsCpu | quote }}
+        vault.hashicorp.com/agent-limits-cpu: {{ .agentResources.limitsCpu | quote }}
+        vault.hashicorp.com/agent-requests-mem: {{ .agentResources.requestsMem | quote }}
+        vault.hashicorp.com/agent-limits-mem: {{ .agentResources.limitsMem | quote }}
+        {{- end }}
+        {{- end }}
     spec:
       terminationGracePeriodSeconds: 30
+      {{- if .Values.vault.enabled }}
+      serviceAccountName: {{ .Values.vault.serviceAccount }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001        # the image's `app` user
@@ -55,6 +75,8 @@ spec:
               value: {{ .Values.postgres.database | quote }}
             - name: POSTGRES_USER
               value: {{ .Values.postgres.user | quote }}
+            {{- if not .Values.vault.enabled }}
+            # Without Vault: secrets as env vars from the Kubernetes Secret.
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -65,6 +87,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "booking.secretName" . }}
                   key: admin-token
+            {{- end }}
             - name: SEARCH_SLOTS
               value: {{ .Values.search.slots | toString | quote }}
             - name: SEARCH_QUEUE_TIMEOUT

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import asyncpg
 
-from app import faults
+from app import faults, vault
 
 log = logging.getLogger(__name__)
 
@@ -36,13 +36,16 @@ class SoldOut(Exception):
 
 
 def settings() -> dict:
-    """Connection settings from the environment (names match .env.example)."""
+    """Connection settings. Host, port and database from the environment (names
+    match .env.example); user and password from the Vault Agent file
+    /vault/secrets/db when it exists, else POSTGRES_USER / POSTGRES_PASSWORD."""
+    user, password = vault.db_credentials()
     return {
         "host": os.getenv("POSTGRES_HOST", "localhost"),
         "port": int(os.getenv("POSTGRES_PORT", "5432")),
         "database": os.getenv("POSTGRES_DB", "booking"),
-        "user": os.getenv("POSTGRES_USER", "booking"),
-        "password": os.getenv("POSTGRES_PASSWORD"),
+        "user": user,
+        "password": password,
     }
 
 
@@ -83,7 +86,7 @@ async def connect(retries: int = 30, delay: float = 1.0) -> None:
     async with critical_pool().acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", SCHEMA_LOCK_ID)
         await conn.execute(SCHEMA_PATH.read_text())
-    log.info("database connected and schema applied")
+    log.info("database connected and schema applied (credentials from %s)", vault.source())
 
 
 async def disconnect() -> None:
