@@ -35,7 +35,7 @@ hpa:
 # deploy. "0" (epoch) means "unknown": the bad-release rule cannot fire.
 deploy:
   at: "0"        # unix seconds, e.g. $(date +%s)
-  by: manual     # jenkins | manual | collector
+  by: manual     # jenkins | manual | ansible (first install) | collector
 
 rollingUpdate:
   maxUnavailable: 0   # never fewer ready pods than requested during a rollout

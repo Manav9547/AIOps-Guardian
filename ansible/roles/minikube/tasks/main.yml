@@ -57,6 +57,11 @@
     checksum: "sha256:https://github.com/kubernetes/minikube/releases/download/{{ minikube_version }}/minikube-{{ minikube_os }}-{{ minikube_arch }}.sha256"
     dest: "{{ minikube_bin }}"
     mode: "0755"
+    timeout: 60
+  register: minikube_dl_minikube
+  until: minikube_dl_minikube is succeeded
+  retries: 3
+  delay: 5
 
 - name: Install kubectl {{ minikube_kubectl_version }}
   ansible.builtin.get_url:
@@ -64,6 +69,11 @@
     checksum: "sha256:https://dl.k8s.io/release/{{ minikube_kubectl_version }}/bin/{{ minikube_os }}/{{ minikube_arch }}/kubectl.sha256"
     dest: "{{ minikube_kubectl_bin }}"
     mode: "0755"
+    timeout: 60
+  register: minikube_dl_kubectl
+  until: minikube_dl_kubectl is succeeded
+  retries: 3
+  delay: 5
 
 - name: Download helm {{ minikube_helm_version }}
   ansible.builtin.get_url:
@@ -71,6 +81,11 @@
     checksum: "sha256:https://get.helm.sh/helm-{{ minikube_helm_version }}-{{ minikube_os }}-{{ minikube_arch }}.tar.gz.sha256sum"
     dest: "{{ minikube_cache_dir }}/helm-{{ minikube_helm_version }}.tar.gz"
     mode: "0644"
+    timeout: 60
+  register: minikube_dl_helm
+  until: minikube_dl_helm is succeeded
+  retries: 3
+  delay: 5
 
 - name: Unpack helm
   ansible.builtin.unarchive:

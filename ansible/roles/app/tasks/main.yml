@@ -1,0 +1,109 @@
+# Commit 22: create the project's namespaces and do the first install of the
+# booking release, so `ansible-playbook ansible/site.yml` on a fresh machine
+# ends with the app answering on /health. After that, Jenkins deploys every
+# push to main (make deploy-booking), and this role leaves the release alone.
+
+- name: A Docker Hub user is needed to pick the booking-api image
+  ansible.builtin.assert:
+    that: app_docker_user | length > 0
+    fail_msg: >-
+      Set the Docker Hub account whose booking-api images to deploy:
+      DOCKER_USER=<user> ansible-playbook ansible/site.yml
+    quiet: true
+
+- name: Create the namespaces
+  ansible.builtin.command:
+    argv: ["{{ app_bin_dir }}/kubectl", --context, "{{ app_kube_context }}", apply, -f, "-"]
+    stdin: "{{ lookup('ansible.builtin.template', 'namespaces.yaml.j2') }}"
+  register: app_ns
+  changed_when: app_ns.stdout is search('created|configured')
+
+- name: Check whether the booking release is installed
+  ansible.builtin.command:
+    argv: ["{{ app_bin_dir }}/helm", --kube-context, "{{ app_kube_context }}", status, booking, -n, booking]
+  register: app_release
+  changed_when: false
+  failed_when: false
+
+- name: First install of the booking release
+  when: app_release.rc != 0 or app_redeploy | bool
+  block:
+    - name: List this branch's commits, newest first
+      ansible.builtin.command:
+        argv: [git, log, --first-parent, --format=%h, --abbrev=12, "-{{ app_image_search_depth }}"]
+        chdir: "{{ app_repo_dir }}"
+      register: app_commits
+      changed_when: false
+      when: app_image_tag | length == 0
+
+    - name: List the image tags on Docker Hub
+      ansible.builtin.uri:
+        url: "https://hub.docker.com/v2/repositories/{{ app_docker_user }}/booking-api/tags?page_size=100"
+        return_content: true
+      register: app_hub_tags
+      when: app_image_tag | length == 0
+
+    - name: Pick the newest commit that has an image
+      ansible.builtin.set_fact:
+        app_deploy_tag: >-
+          {{ app_image_tag if app_image_tag | length > 0 else
+             (app_commits.stdout_lines
+              | select('in', app_hub_tags.json.results | map(attribute='name') | list)
+              | list + [''])[0] }}
+
+    - name: Stop if no commit on this branch has an image
+      ansible.builtin.assert:
+        that: app_deploy_tag | length > 0
+        fail_msg: >-
+          None of the last {{ app_image_search_depth }} commits on this branch has an
+          image at {{ app_docker_user }}/booking-api on Docker Hub. Let Jenkins build
+          main once, or pick a tag yourself: -e app_image_tag=<tag>
+        quiet: true
+
+    - name: Deploy with make deploy-booking
+      ansible.builtin.command:
+        argv:
+          - make
+          - --no-print-directory
+          - deploy-booking
+          - "DOCKER_USER={{ app_docker_user }}"
+          - "TAG={{ app_deploy_tag }}"
+          - DEPLOY_BY=ansible
+          # A first install also pulls Postgres, which can take a few minutes.
+          - DEPLOY_TIMEOUT=10m
+          # Pin the context, so this never deploys to some other cluster.
+          - "KUBECTL={{ app_bin_dir }}/kubectl --context {{ app_kube_context }}"
+          - "HELM={{ app_bin_dir }}/helm --kube-context {{ app_kube_context }}"
+        chdir: "{{ app_repo_dir }}"
+      register: app_deploy
+      changed_when: true
+
+    - name: Show the deploy result
+      ansible.builtin.debug:
+        msg: "{{ app_deploy.stdout_lines | select('search', '^(deploy-booking|booking-health):') | list }}"
+
+- name: The booking API answers /health with 200
+  ansible.builtin.command:
+    argv:
+      - make
+      - --no-print-directory
+      - booking-health
+      - "KUBECTL={{ app_bin_dir }}/kubectl --context {{ app_kube_context }}"
+    chdir: "{{ app_repo_dir }}"
+  changed_when: false
+
+- name: Get the Minikube IP
+  ansible.builtin.command:
+    argv: ["{{ app_bin_dir }}/minikube", ip, --profile, "{{ app_kube_context }}"]
+  register: app_minikube_ip
+  changed_when: false
+
+- name: Booking API is up
+  ansible.builtin.debug:
+    msg:
+      - "{{ 'Installed ' ~ app_docker_user ~ '/booking-api:' ~ app_deploy_tag
+           if app_deploy_tag is defined else
+           'Release already installed: left as it is (Jenkins deploys updates; -e app_redeploy=true to force)' }}"
+      - "App:         http://{{ app_minikube_ip.stdout }}:30080"
+      - "Chaos panel: http://{{ app_minikube_ip.stdout }}:30080/chaos"
+      - "Admin token: kubectl -n booking get secret booking-secrets -o jsonpath='{.data.admin-token}' | base64 -d"
