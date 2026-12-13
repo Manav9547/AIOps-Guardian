@@ -7,7 +7,10 @@
 # Deploys DOCKER_USER's booking-api image on a first install:
 #                   DOCKER_USER=<user> ansible-playbook ansible/site.yml
 #
-# Later commits add the vault (23), elk (27) and monitoring (29) roles.
+# Once, to put the Docker Hub token in Vault for Jenkins (commit 25):
+#                   DOCKER_USER=<user> DOCKERHUB_TOKEN=<token> ansible-playbook ansible/site.yml
+#
+# Later commits add the elk (27) and monitoring (29) roles.
 - name: AIOps Guardian local platform
   hosts: local
   gather_facts: true
@@ -15,5 +18,9 @@
   roles:
     - role: minikube
       tags: [minikube]
+    # Before app: on a fresh cluster it creates the DB password and admin token
+    # that both Vault and the booking release use.
+    - role: vault
+      tags: [vault]
     - role: app
       tags: [app]
