@@ -1,0 +1,92 @@
+# ELK 8.15.3 on the laptop, outside Minikube (commit 26).
+#
+#   docker compose -f elk/docker-compose.yml up -d --wait    (or docker-compose)
+#
+# Filebeat in the cluster (commit 28) sends pod logs to Logstash at
+# host.minikube.internal:5044. Logstash parses the app's JSON lines and writes
+# them to Elasticsearch, index app-logs-YYYY.MM.dd. Kibana: http://localhost:5601
+#
+# Single node and security off: a local, single-user setup with no secrets in
+# it. Only the Beats port is open beyond localhost (Minikube must reach it);
+# Elasticsearch and Kibana answer on 127.0.0.1 only.
+#
+# Memory: about 3 GB in total (Elasticsearch 1 GB heap, Logstash 512 MB heap,
+# Kibana). Stop it when you are not working on logs: docker compose ... stop
+
+name: aiops-elk
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    environment:
+      - discovery.type=single-node      # also skips the production bootstrap checks
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g      # heap 1 GB (guide)
+      # No mmap: works without raising the host's vm.max_map_count (needs sudo).
+      - node.store.allow_mmap=false
+      - cluster.routing.allocation.disk.threshold_enabled=false
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.15.3
+    environment:
+      - LS_JAVA_OPTS=-Xms512m -Xmx512m
+      - xpack.monitoring.enabled=false
+      - config.reload.automatic=true    # edits to pipeline.conf apply without a restart
+      - pipeline.ecs_compatibility=disabled
+    volumes:
+      # The folder, not the single file: editors replace a file when saving,
+      # and a single-file mount would keep showing the old one.
+      - ./logstash:/usr/share/logstash/pipeline:ro
+    ports:
+      # Beats from Filebeat in Minikube. On all interfaces, because Minikube
+      # reaches the host on its own Docker network (host.minikube.internal).
+      # Set LOGSTASH_BIND=127.0.0.1 to keep it off the LAN when not needed.
+      - "${LOGSTASH_BIND:-0.0.0.0}:5044:5044"
+      - "127.0.0.1:9600:9600"           # Logstash monitoring API (health)
+    mem_limit: 1g
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9600/_node/pipelines/main >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - TELEMETRY_OPTIN=false
+      - NODE_OPTIONS=--max-old-space-size=512
+    ports:
+      - "127.0.0.1:5601:5601"
+    mem_limit: 1g
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 40
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  esdata:     # logs survive `down`; `down -v` deletes them
