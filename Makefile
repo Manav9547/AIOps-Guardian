@@ -26,6 +26,12 @@ NAMESPACE      := booking
 DEFAULT_FLOOR  := 2
 DEPLOY_BY      ?= manual
 DEPLOY_TIMEOUT ?= 5m
+# Vault (commit 25). Linux: the vault role exposes Vault on this NodePort of the
+# Minikube node, found through the kubeconfig. macOS/Windows: run
+# `make vault-forward` and set VAULT_ADDR=http://127.0.0.1:8200 (for Jenkins:
+# a global environment variable). Only evaluated by the targets that use it.
+VAULT_NODEPORT ?= 30820
+VAULT_ADDR     ?= http://$(shell $(KUBECTL) get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null):$(VAULT_NODEPORT)
 
 define todo
 	@echo "make $@: not implemented yet (added in commit $(1))" >&2; exit 1
@@ -37,7 +43,7 @@ endef
         train \
         images push check-docker-user check-blocked \
         deploy-booking booking-health jenkins-kube-access deploy-guardian smoke \
-        vault-forward \
+        vault-forward vault-dockerhub-user \
         guardian-pause guardian-resume guardian-dry-run guardian-live \
         demo-reset
 
@@ -105,11 +111,21 @@ ifneq ($(wildcard guardian/Dockerfile),)
 	docker build -f guardian/Dockerfile -t $(GUARD_IMAGE):$(TAG) -t $(GUARD_IMAGE):latest .
 endif
 
-# With DOCKERHUB_TOKEN set (Jenkins), logs in to a throwaway DOCKER_CONFIG that is
-# deleted afterwards, so the token never stays on disk. Without it, uses your own
-# `docker login`. Credentials come from Vault instead of Jenkins in commit 25.
-push: check-docker-user ## Push $(TAG) and latest to Docker Hub (needs `docker login` or DOCKERHUB_TOKEN)
+# Where the Docker Hub token comes from, first match wins:
+#   VAULT_ROLE_ID + VAULT_SECRET_ID set (Jenkins, commit 25): read from Vault,
+#       secret/jenkins/dockerhub, with the read-only AppRole;
+#   DOCKERHUB_TOKEN set: used as is;
+#   neither: your own `docker login`.
+# With a token, it logs in to a throwaway DOCKER_CONFIG that is deleted
+# afterwards, so the token never stays on disk.
+push: check-docker-user ## Push $(TAG) and latest to Docker Hub (token from Vault, DOCKERHUB_TOKEN or your docker login)
 	@set -eu; \
+	if [ -n "$${VAULT_ROLE_ID:-}" ]; then \
+		echo "push: Docker Hub credentials from Vault ($(VAULT_ADDR))"; \
+		{ read -r hub_user; read -r DOCKERHUB_TOKEN; } < <(VAULT_ADDR="$(VAULT_ADDR)" ci/vault-kv.sh jenkins/dockerhub username token) || true; \
+		[ -n "$${DOCKERHUB_TOKEN:-}" ] || { echo "push: could not read the Docker Hub token from Vault" >&2; exit 1; }; \
+		[ "$$hub_user" = "$(DOCKER_USER)" ] || { echo "push: Vault holds Docker Hub user '$$hub_user', but the images are named for '$(DOCKER_USER)'" >&2; exit 1; }; \
+	fi; \
 	if [ -n "$${DOCKERHUB_TOKEN:-}" ]; then \
 		export DOCKER_CONFIG="$$(mktemp -d)"; \
 		trap 'rm -rf "$$DOCKER_CONFIG"' EXIT; \
@@ -120,6 +136,11 @@ push: check-docker-user ## Push $(TAG) and latest to Docker Hub (needs `docker l
 		docker push "$$img:$(TAG)"; \
 		docker push "$$img:latest"; \
 	done
+
+# Prints the Docker Hub username stored in Vault (public: it is in the image
+# name). Jenkins sets DOCKER_USER from it, so the credential lives only in Vault.
+vault-dockerhub-user:
+	@VAULT_ADDR="$(VAULT_ADDR)" ci/vault-kv.sh jenkins/dockerhub username
 
 check-docker-user:
 	@if [ "$(DOCKER_USER)" = changeme ] || [ -z "$(DOCKER_USER)" ]; then \
@@ -184,8 +205,12 @@ deploy-guardian: ## helm upgrade the separate guardian release (commit 39)
 smoke: ## Post-deploy smoke test with k6 (commit 32)
 	$(call todo,32)
 
-vault-forward: ## Port-forward Vault to localhost:8200 (commit 25)
-	$(call todo,25)
+# For hosts that cannot reach the Minikube IP (Docker Desktop on macOS/Windows):
+# keep it running in a terminal while Jenkins builds or while you use the UI.
+vault-forward: ## Port-forward Vault to localhost:8200 (macOS/Windows; Linux uses NodePort $(VAULT_NODEPORT))
+	@echo "Vault on http://127.0.0.1:8200 (Ctrl-C to stop). Root token for the UI:"
+	@echo "  kubectl -n vault get secret vault-seed -o jsonpath='{.data.root-token}' | base64 -d; echo"
+	$(KUBECTL) -n vault port-forward svc/vault 8200:8200
 
 ##@ Guardian control
 

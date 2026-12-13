@@ -19,7 +19,7 @@ to Docker Hub, so add the `dockerhub` credential
 7. [First build](#7-first-build)
 8. [How the pipeline runs](#8-how-the-pipeline-runs)
 9. [Troubleshooting](#9-troubleshooting)
-10. [Docker Hub credentials](#10-docker-hub-credentials)
+10. [Docker Hub credentials from Vault](#10-docker-hub-credentials-from-vault)
 11. [Cluster access for deploys](#11-cluster-access-for-deploys)
 
 ## 1. Why a native install
@@ -211,8 +211,9 @@ your own machine (`make lint`, `make test`) to debug it.
 | Checkout | `checkout scm` | clones the commit being built |
 | Lint | `make lint` | ruff in the test image (rules in `ruff.toml`), no database |
 | Test | `make test` | pytest in the test image against a throwaway Postgres |
-| Build images | `make images TAG=<sha>` | builds `<user>/booking-api:<sha>` and `:latest` |
-| Push images | `make push TAG=<sha>` | pushes both tags to Docker Hub with the `dockerhub` credential |
+| Build images | `make vault-dockerhub-user`, `make images TAG=<sha>` | reads the Docker Hub user from Vault, builds `<user>/booking-api:<sha>` and `:latest` |
+| Push images | `make push TAG=<sha>` | reads the Docker Hub token from Vault with the `vault-approle` credential, pushes both tags |
+| Deploy booking | `make deploy-booking TAG=<sha>` | helm upgrade, keeping the HPA floor; fails unless `/health` is 200 (section 11) |
 | *(always)* | `make ci-clean`, `cleanWs()` | removes this build's containers, volume and workspace |
 
 **CI never touches your dev stack.** The Jenkinsfile sets, for every build:
@@ -249,48 +250,101 @@ build number from the job page:
 COMPOSE_PROJECT_NAME=aiops-ci-<build number> make ci-clean
 ```
 
-## 10. Docker Hub credentials
+## 10. Docker Hub credentials from Vault
 
-*Commit 15.* The **Build images** and **Push images** stages publish
+*Commits 15 and 25.* The **Build images** and **Push images** stages publish
 `<your Docker Hub user>/booking-api:<12-char commit SHA>` and `:latest`.
-For now the login lives in the Jenkins credential store; commit 25 moves it
-to Vault.
+The Docker Hub login lives **only in Vault** (`secret/jenkins/dockerhub`).
+Jenkins holds a single credential, the read-only Vault AppRole `jenkins`,
+which can read `secret/jenkins/*` and nothing else.
 
-1. **Docker Hub access token.** Sign in at <https://hub.docker.com> →
-   **Account settings → Personal access tokens → Generate new token**.
-   Description `jenkins-aiops`, access **Read & Write**. Copy the token: Docker
-   Hub shows it only once. Use the token, not your Docker Hub password.
-2. **Add it to Jenkins.** **Manage Jenkins → Credentials → System → Global
-   credentials (unrestricted) → Add Credentials**:
+At build time `ci/vault-kv.sh` logs in to Vault with the AppRole, reads the
+username and token, and revokes its short-lived Vault token. `make push`
+then logs in to Docker Hub with a temporary `DOCKER_CONFIG` folder that is
+deleted straight after the push. The token is never stored in Jenkins, on a
+command line, or in the `jenkins` user's `~/.docker/config.json`.
 
-   | Field | Value |
-   |---|---|
-   | Kind | Username with password |
-   | Scope | Global |
-   | Username | your Docker Hub username (lower case) |
-   | Password | the access token |
-   | ID | `dockerhub` (exactly: the Jenkinsfile looks it up by this ID) |
-   | Description | Docker Hub push token |
+### 1. Docker Hub access token
 
-3. **Build Now.** The log ends with lines like:
-   ```
-   Image tag: f6bc0e7968a3
-   Login Succeeded
-   pushing <user>/booking-api:f6bc0e7968a3 and <user>/booking-api:latest
-   f6bc0e7968a3: digest: sha256:... size: 1789
-   latest: digest: sha256:... size: 1789
-   Finished: SUCCESS
-   ```
-   The token is masked in the log; the Docker Hub username is shown, since it
-   is part of the public image name anyway.
-4. **Check Docker Hub.** `https://hub.docker.com/r/<user>/booking-api/tags`
-   lists the SHA tag and `latest`.
+Sign in at <https://hub.docker.com> → **Account settings → Personal access
+tokens → Generate new token**. Description `jenkins-aiops`, access **Read &
+Write**. Copy the token: Docker Hub shows it only once. Use the token, not
+your Docker Hub password.
 
-`make push` logs in with a temporary `DOCKER_CONFIG` folder that is deleted
-straight after the push, so the token is never saved in the `jenkins` user's
-`~/.docker/config.json`.
+### 2. Put it in Vault (once)
 
-**By hand.** The same targets work on your own machine after `docker login`:
+The Ansible vault role stores it, and re-seeds it after every Vault restart
+([setup-vault.md](setup-vault.md)):
+
+```bash
+read -rs DOCKERHUB_TOKEN; export DOCKERHUB_TOKEN      # paste the token, Enter
+DOCKER_USER=<user> ansible-playbook ansible/site.yml --tags vault
+unset DOCKERHUB_TOKEN
+```
+
+The output lists `CHANGED secret/jenkins/dockerhub`. To replace the token
+later, run the same commands with the new one.
+
+### 3. Give Jenkins the AppRole
+
+Print the AppRole's two ids:
+
+```bash
+kubectl -n vault get secret vault-seed -o jsonpath='{.data.jenkins-role-id}'   | base64 -d; echo
+kubectl -n vault get secret vault-seed -o jsonpath='{.data.jenkins-secret-id}' | base64 -d; echo
+```
+
+**Manage Jenkins → Credentials → System → Global credentials (unrestricted)
+→ Add Credentials**:
+
+| Field | Value |
+|---|---|
+| Kind | Username with password |
+| Scope | Global |
+| Username | the `role_id` |
+| Password | the `secret_id` |
+| ID | `vault-approle` (exactly: the Jenkinsfile looks it up by this ID) |
+| Description | Vault AppRole jenkins (read-only secret/jenkins/*) |
+
+Both ids are fixed: they survive Vault restarts (the vault role re-creates
+them from `vault-seed`), so this credential never needs updating, unless
+the cluster is deleted (`minikube delete`): then repeat this step.
+
+**Delete the old `dockerhub` credential** from commit 15. Nothing uses it
+any more, and keeping a Docker Hub token in Jenkins defeats the point.
+
+### 4. How Jenkins reaches Vault
+
+| Host | How | Setup |
+|---|---|---|
+| **Linux** | Vault's NodePort `30820` on the Minikube IP. `make` finds the IP through the `jenkins` user's kubeconfig (section 11). | Nothing more |
+| **macOS / Windows** (Docker Desktop: the Minikube IP is not reachable) | `make vault-forward` (a `kubectl port-forward` to `localhost:8200`) | Keep `make vault-forward` running in a terminal while Jenkins builds, and add the global environment variable `VAULT_ADDR` = `http://127.0.0.1:8200` (**Manage Jenkins → System → Global properties**) |
+
+Check from the Jenkins user's point of view (Linux):
+
+```bash
+sudo -u jenkins -H curl -s "http://$(minikube ip):30820/v1/sys/health"   # {"initialized":true,"sealed":false,...}
+```
+
+### 5. Build Now
+
+The log shows:
+
+```
+Docker Hub user (from Vault): <user>
+...
+push: Docker Hub credentials from Vault (http://192.168.49.2:30820)
+Login Succeeded
+pushing <user>/booking-api:<sha> and <user>/booking-api:latest
+<sha>: digest: sha256:... size: 1789
+latest: digest: sha256:... size: 1789
+```
+
+The `role_id` and `secret_id` are masked in the log. Then check
+`https://hub.docker.com/r/<user>/booking-api/tags`.
+
+**By hand.** `make images` and `make push` still work on your own machine
+after `docker login` (no Vault needed):
 
 ```bash
 make images DOCKER_USER=<user>
@@ -299,10 +353,14 @@ make push   DOCKER_USER=<user>
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `ERROR: Could not find credentials entry with ID 'dockerhub'` | Credential missing or named differently | Step 2, ID exactly `dockerhub` |
-| `unauthorized: incorrect username or password` | Password field holds the account password, or the token was revoked | New token (step 1), update the credential |
+| `ERROR: Could not find credentials entry with ID 'vault-approle'` | Credential missing or named differently | Step 3, ID exactly `vault-approle` |
+| `vault-kv: cannot reach Vault at http://:30820` | The `jenkins` user cannot reach the cluster, so the Minikube IP is empty | `make jenkins-kube-access` (section 11); `minikube status` |
+| `vault-kv: cannot reach Vault at http://127.0.0.1:8200` | macOS/Windows: `make vault-forward` not running | Start it (step 4) |
+| `vault-kv: POST /v1/auth/approle/login -> HTTP 400: invalid role or secret ID` | Vault was never seeded since a restart, or the cluster was recreated | `ansible-playbook ansible/site.yml --tags vault`; after `minikube delete` also redo step 3 |
+| `vault-kv: GET /v1/secret/data/jenkins/dockerhub -> HTTP 404` | Token not in Vault yet | Step 2 |
+| `push: Vault holds Docker Hub user 'x', but the images are named for 'y'` | `DOCKER_USER` set somewhere else (e.g. a Jenkins global variable) | Remove that variable; the pipeline takes the user from Vault |
+| `unauthorized: incorrect username or password` | Token in Vault is wrong or revoked | New token (step 1), then step 2 again |
 | `denied: requested access to the resource is denied` | Token is **Read-only**, or the username has capitals | Token with **Read & Write**; lower-case username |
-| `Set DOCKER_USER to your Docker Hub username` | Ran `make images` / `make push` by hand without it | Add `DOCKER_USER=<user>` |
 
 ## 11. Cluster access for deploys
 

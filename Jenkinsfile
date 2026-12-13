@@ -1,16 +1,19 @@
 // AIOps Guardian pipeline: checkout, lint, test (commit 14), build and push
 // the app image tagged with the commit SHA (commit 15), started automatically
 // by every push to main through a smee.io webhook (commit 16), and deployed to
-// Minikube with helm, keeping the live HPA floor (commit 21).
+// Minikube with helm, keeping the live HPA floor (commit 21). Docker Hub
+// credentials come from Vault through a read-only AppRole (commit 25).
 //
 // Every stage calls a make target, so any stage can be run by hand when
 // debugging. Later commits add the remaining stages of the guide's pipeline:
-//   Train model (48) · creds from Vault instead of Jenkins (25)
-//   Blocked tag? (41) · Deploy guardian (39) · Smoke test (32)
+//   Train model (48) · Blocked tag? (41) · Deploy guardian (39) · Smoke test (32)
 //
 // Needs (docs/setup-jenkins.md):
-//   section 10: Jenkins credential id `dockerhub` (Docker Hub username + access token)
+//   section 10: Jenkins credential id `vault-approle` (Vault AppRole role_id + secret_id;
+//               the Docker Hub login itself is only in Vault: secret/jenkins/dockerhub)
 //   section 11: kubectl, helm and a Minikube kubeconfig for the jenkins user
+// macOS/Windows hosts also need `make vault-forward` running and the global
+// environment variable VAULT_ADDR=http://127.0.0.1:8200 (Linux: found automatically).
 
 pipeline {
     agent any
@@ -66,21 +69,29 @@ pipeline {
 
         stage('Build images') {
             steps {
-                withCredentials([usernamePassword(credentialsId: 'dockerhub',
-                                                  usernameVariable: 'DOCKER_USER',
-                                                  passwordVariable: 'UNUSED')]) {
-                    sh 'make images TAG=$TAG'
+                // The Docker Hub user names the images (<user>/booking-api). It is
+                // public, so it is kept in env.DOCKER_USER for the later stages.
+                withCredentials([usernamePassword(credentialsId: 'vault-approle',
+                                                  usernameVariable: 'VAULT_ROLE_ID',
+                                                  passwordVariable: 'VAULT_SECRET_ID')]) {
+                    script {
+                        env.DOCKER_USER = sh(script: 'make --no-print-directory vault-dockerhub-user',
+                                             returnStdout: true).trim()
+                    }
                 }
+                echo "Docker Hub user (from Vault): ${env.DOCKER_USER}"
+                sh 'make images TAG=$TAG'
             }
         }
 
         stage('Push images') {
             steps {
-                // make push logs in with a throwaway DOCKER_CONFIG, so the token
-                // is never left in the jenkins user's ~/.docker/config.json.
-                withCredentials([usernamePassword(credentialsId: 'dockerhub',
-                                                  usernameVariable: 'DOCKER_USER',
-                                                  passwordVariable: 'DOCKERHUB_TOKEN')]) {
+                // make push reads the token from Vault with the AppRole and logs in
+                // with a throwaway DOCKER_CONFIG, so the token is never stored in
+                // Jenkins or left in the jenkins user's ~/.docker/config.json.
+                withCredentials([usernamePassword(credentialsId: 'vault-approle',
+                                                  usernameVariable: 'VAULT_ROLE_ID',
+                                                  passwordVariable: 'VAULT_SECRET_ID')]) {
                     sh 'make push TAG=$TAG'
                 }
             }
@@ -92,11 +103,7 @@ pipeline {
                 // floor so a deploy never undoes the guardian, then GET /health:
                 // anything but 200 fails the build. Needs cluster access for the
                 // jenkins user (docs/setup-jenkins.md, section 11).
-                withCredentials([usernamePassword(credentialsId: 'dockerhub',
-                                                  usernameVariable: 'DOCKER_USER',
-                                                  passwordVariable: 'UNUSED')]) {
-                    sh 'make deploy-booking TAG=$TAG DEPLOY_BY=jenkins'
-                }
+                sh 'make deploy-booking TAG=$TAG DEPLOY_BY=jenkins'
             }
         }
     }
