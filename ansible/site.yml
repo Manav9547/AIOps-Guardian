@@ -10,7 +10,9 @@
 # Once, to put the Docker Hub token in Vault for Jenkins (commit 25):
 #                   DOCKER_USER=<user> DOCKERHUB_TOKEN=<token> ansible-playbook ansible/site.yml
 #
-# Later commits add the elk (27) and monitoring (29) roles.
+# Without ELK (it needs about 3 GB): ansible-playbook ansible/site.yml --skip-tags elk
+#
+# A later commit adds the monitoring (29) role.
 - name: AIOps Guardian local platform
   hosts: local
   gather_facts: true
@@ -24,3 +26,6 @@
       tags: [vault]
     - role: app
       tags: [app]
+    # ELK runs with Docker Compose on this machine, outside the cluster.
+    - role: elk
+      tags: [elk]
