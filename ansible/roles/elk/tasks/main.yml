@@ -1,0 +1,102 @@
+# Commit 27: start the ELK stack (commit 26) and wait until Kibana answers.
+# Safe to run again: a running stack is left as it is.
+
+- name: Find Docker Compose (plugin or standalone binary)
+  ansible.builtin.command: docker compose version
+  register: elk_compose_plugin
+  changed_when: false
+  failed_when: false
+
+- name: Set the compose command
+  ansible.builtin.set_fact:
+    elk_compose: "{{ (['docker', 'compose'] if elk_compose_plugin.rc == 0 else ['docker-compose'])
+                     + ['-f', elk_compose_file] }}"
+
+- name: List the running ELK services
+  ansible.builtin.command:
+    argv: "{{ elk_compose + ['ps', '--services', '--status', 'running'] }}"
+  register: elk_running
+  changed_when: false
+
+# /proc/meminfo's MemAvailable, read now (the gathered facts may be minutes old).
+- name: Read available memory
+  ansible.builtin.command: awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo
+  register: elk_mem_available
+  changed_when: false
+  when: ansible_system == 'Linux'
+
+- name: There must be enough free memory to start ELK
+  ansible.builtin.assert:
+    that: elk_mem_available.stdout | int >= elk_min_available_mb | int
+    fail_msg: >-
+      ELK needs about {{ elk_min_available_mb }} MB but only
+      {{ elk_mem_available.stdout }} MB is available. Free some memory
+      (minikube stop, close other apps), give the VM more, or skip this role:
+      ansible-playbook ansible/site.yml --skip-tags elk.
+      (-e elk_min_available_mb=0 starts it anyway.)
+    quiet: true
+  when:
+    - ansible_system == 'Linux'
+    - elk_min_available_mb | int > 0
+    # Only for a cold start: when part of the stack runs, it already holds most
+    # of the memory, and starting the rest needs far less.
+    - elk_running.stdout_lines | length == 0
+
+- name: Start Elasticsearch, Logstash and Kibana
+  ansible.builtin.command:
+    argv: "{{ elk_compose + ['up', '-d', '--wait'] }}"
+  environment:
+    LOGSTASH_BIND: "{{ elk_logstash_bind }}"
+  register: elk_up
+  # compose reports what it did on stderr: "Container ... Started/Created/Recreated".
+  changed_when: elk_up.stderr is search('Started|Created|Recreated')
+
+- name: Wait until Kibana answers
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/status"
+    return_content: true
+  register: elk_kibana
+  until: elk_kibana.status == 200 and elk_kibana.json.status.overall.level == 'available'
+  retries: "{{ (elk_kibana_timeout | int / 10) | int }}"
+  delay: 10
+
+- name: Check the Kibana data view
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/data_views/data_view/{{ elk_data_view_id }}"
+    status_code: [200, 404]
+  register: elk_data_view
+
+- name: Create the Kibana data view for the app logs
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/data_views/data_view"
+    method: POST
+    headers:
+      kbn-xsrf: "true"
+    body_format: json
+    body:
+      data_view:
+        id: "{{ elk_data_view_id }}"
+        name: "{{ elk_data_view_id }}"
+        title: "{{ elk_data_view_pattern }}"
+        timeFieldName: "@timestamp"
+  when: elk_data_view.status == 404
+  changed_when: true
+
+- name: Read the Elasticsearch heap and log indices
+  ansible.builtin.uri:
+    url: "{{ elk_elasticsearch_url }}/{{ item }}"
+    return_content: true
+  loop:
+    - _nodes/jvm?filter_path=nodes.*.jvm.mem.heap_max_in_bytes
+    - _cat/indices/app-logs-*?h=index,docs.count&s=index
+  register: elk_info
+
+- name: ELK is up
+  ansible.builtin.debug:
+    msg:
+      - "Kibana {{ elk_kibana.json.version.number }}: {{ elk_kibana_url }} (data view {{ elk_data_view_pattern }})"
+      - "Elasticsearch heap: {{ (elk_info.results[0].json.nodes.values() | first).jvm.mem.heap_max_in_bytes
+                                // 1048576 }} MB"
+      - "Logstash Beats input: {{ elk_logstash_bind }}:5044 (from Minikube: host.minikube.internal:5044)"
+      - "Log indices: {{ elk_info.results[1].content | trim | default('none yet', true) }}"
+      - "Stop it to free about 3 GB: {{ elk_compose | join(' ') }} stop"

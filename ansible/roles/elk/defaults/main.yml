@@ -1,0 +1,25 @@
+# ELK 8.15.3 with Docker Compose on this machine (elk/docker-compose.yml).
+elk_repo_dir: "{{ playbook_dir | dirname }}"
+elk_compose_file: "{{ elk_repo_dir }}/elk/docker-compose.yml"
+elk_project: aiops-elk                   # the compose file's `name:`
+
+elk_elasticsearch_url: http://127.0.0.1:9200
+elk_kibana_url: http://127.0.0.1:5601
+
+# Where Logstash's Beats port 5044 listens. 0.0.0.0: reachable from Minikube
+# (host.minikube.internal). 127.0.0.1: keeps it off the LAN, but then the
+# cluster's Filebeat (commit 28) cannot reach it either.
+elk_logstash_bind: 0.0.0.0
+
+# ELK needs about 3 GB. Before starting it from stopped, the role checks that this much
+# memory is available, so it stops with a clear message instead of
+# Elasticsearch being killed half-way. 0 skips the check.
+elk_min_available_mb: 2800
+
+# Seconds to wait for Kibana to report "available" (first start: 1 to 3 min).
+elk_kibana_timeout: 300
+
+# Kibana data view for the Logstash indices, with a fixed id that dashboards
+# (commit 31) can refer to.
+elk_data_view_id: app-logs
+elk_data_view_pattern: app-logs-*

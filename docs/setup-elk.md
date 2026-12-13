@@ -34,8 +34,20 @@ something else (`stop` keeps the logs).
 
 ## Start, stop, check
 
-From the repository root. Use `docker compose` (plugin) or `docker-compose`
-(standalone), whichever you have. Commit 27 makes the Ansible playbook do this.
+The Ansible playbook starts it (role `elk`, commit 27), waits until Kibana
+answers, and creates the Kibana data view `app-logs-*`:
+
+```bash
+ansible-playbook ansible/site.yml --tags elk         # only ELK
+ansible-playbook ansible/site.yml --skip-tags elk    # everything except ELK
+```
+
+Before a cold start it checks that about 2.8 GB of memory is available, and
+stops with a message if not (`-e elk_min_available_mb=0` starts it anyway).
+The first start takes 2 to 4 minutes.
+
+By hand, from the repository root, with `docker compose` (plugin) or
+`docker-compose` (standalone), whichever you have:
 
 ```bash
 docker compose -f elk/docker-compose.yml up -d --wait      # about 1 to 2 min; first time also downloads about 2.5 GB
@@ -103,8 +115,9 @@ Logstash inside the cluster and keep Elasticsearch and Kibana on the host.
 
 ## Kibana
 
-<http://localhost:5601> → **Discover** → **Create data view**: name
-`app-logs`, index pattern `app-logs-*`, timestamp field `@timestamp`.
+<http://localhost:5601> → **Discover**, data view **app-logs** (created by
+the playbook, id `app-logs`, pattern `app-logs-*`, time field `@timestamp`).
+Started by hand instead: **Create data view** with those values.
 Commit 31 imports a ready-made dashboard.
 
 ## Troubleshooting
@@ -112,6 +125,7 @@ Commit 31 imports a ready-made dashboard.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `up --wait` fails, `elasticsearch` exited with code 137 | Out of memory | Free memory (`minikube stop`, close apps) or give the VM more |
+| Playbook: `ELK needs about 2800 MB but only ... MB is available` | Not enough free memory for a cold start | As above, or `--skip-tags elk` |
 | Elasticsearch log: `max virtual memory areas vm.max_map_count [65530] is too low` | mmap turned back on | Keep `node.store.allow_mmap=false`, or `sudo sysctl -w vm.max_map_count=262144` |
 | Kibana stays `starting` for minutes | Elasticsearch slow to start on a busy machine | Wait; `docker compose -f elk/docker-compose.yml logs kibana` |
 | `port is already allocated` on 5044, 9200 or 5601 | Another ELK or service already uses it | `docker ps`, stop the other one |
