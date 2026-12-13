@@ -91,9 +91,32 @@ postgres:
     limits:
       memory: 512Mi
 
-# Leave empty: generated once on first install, then reused on every upgrade
-# and rollback (and kept by `helm uninstall`, so it always matches the data
-# already on the Postgres volume). Commit 24 moves both into Vault.
+# The booking-secrets Kubernetes Secret. Leave empty: generated once on first
+# install, then reused on every upgrade and rollback (and kept by `helm
+# uninstall`, so it always matches the data already on the Postgres volume).
+# It is the seed the vault role loads into Vault (dev mode forgets on restart).
+# With vault.enabled the API pods never see it; Postgres still reads it, so the
+# database starts even while a restarted dev-mode Vault is still empty.
 secrets:
   dbPassword: ""
   adminToken: ""
+
+# Commit 24: the API pods get the DB login and admin token from Vault.
+# Vault Agent runs as an init container (pre-populate only: these secrets do
+# not change, and a long-running sidecar would add its CPU request to every pod
+# and skew the HPA). It logs in with the pod's service account through Vault's
+# Kubernetes auth role and writes JSON files the app reads at startup:
+#   /vault/secrets/db     {"username": ..., "password": ...}
+#   /vault/secrets/admin  {"token": ...}
+# false = old behaviour: env vars from booking-secrets (clusters without Vault).
+vault:
+  enabled: true
+  role: booking                          # Kubernetes auth role (ansible vault role)
+  serviceAccount: booking-api            # bound to that role in Vault
+  dbPath: secret/data/booking/db
+  adminPath: secret/data/booking/admin
+  agentResources:                        # the init container only; gone once the pod runs
+    requestsCpu: 25m
+    limitsCpu: 100m
+    requestsMem: 32Mi
+    limitsMem: 64Mi
