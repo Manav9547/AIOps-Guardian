@@ -11,9 +11,10 @@ It runs these roles in order:
 | Role | Commit | Does |
 |---|---|---|
 | `minikube` | 18 | Installs the pinned `minikube`, `kubectl` and `helm` into `~/.local/bin`, starts Minikube (Docker driver, 4 CPUs, 8 GB, Kubernetes v1.31.0) with the **metrics-server** addon, and waits until `kubectl top nodes` shows live CPU and memory |
+| `vault` | 23 | Installs Vault in dev mode in namespace `vault` and seeds it with the DB password, admin token and Docker Hub credentials; enables Kubernetes auth and a Jenkins AppRole. See [setup-vault.md](setup-vault.md) |
 | `app` | 22 | Creates the namespaces `booking`, `guardian`, `monitoring` and `vault`, does the **first install** of the booking release, and checks `/health` (section 5) |
 
-Later commits add the Vault (23), ELK (27) and monitoring (29) roles.
+Later commits add the ELK (27) and monitoring (29) roles.
 
 It needs no sudo, and running it again is safe: a running cluster and an
 installed release are left alone.

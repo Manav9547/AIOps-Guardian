@@ -1,0 +1,80 @@
+#!/bin/sh
+# Runs inside the vault-0 pod (kubectl exec -i ... sh -s), fed on stdin, so no
+# secret appears on the host's command line. Idempotent: prints "CHANGED <what>"
+# for each thing it had to create or update, and nothing else on stdout.
+set -eu
+export VAULT_TOKEN="$VAULT_DEV_ROOT_TOKEN_ID"
+
+# --- KV v2 at secret/ (dev mode mounts it already) --------------------------
+vault secrets list -format=json | grep -q '"secret/"' || {
+  vault secrets enable -path=secret kv-v2 >/dev/null; echo "CHANGED kv mount secret/"; }
+
+# seed <path> key=value...: write only when a value differs, so re-runs do not
+# pile up KV versions.
+seed() {
+  p=$1; shift; same=1
+  for kv in "$@"; do
+    k=${kv%%=*}; v=${kv#*=}
+    [ "$(vault kv get -mount=secret -field="$k" "$p" 2>/dev/null)" = "$v" ] || same=0
+  done
+  [ "$same" = 1 ] || { vault kv put -mount=secret "$p" "$@" >/dev/null; echo "CHANGED secret/$p"; }
+}
+
+seed booking/db 'username={{ vault_db_user }}' 'password={{ vault_seed["db-password"] }}'
+seed booking/admin 'token={{ vault_seed["admin-token"] }}'
+{% if vault_seed["dockerhub-token"] | default('') | length > 0 %}
+seed jenkins/dockerhub 'username={{ vault_seed["dockerhub-username"] }}' 'token={{ vault_seed["dockerhub-token"] }}'
+{% else %}
+echo "SKIPPED secret/jenkins/dockerhub (no DOCKERHUB_TOKEN given yet)"
+{% endif %}
+
+# --- Policies: read-only ----------------------------------------------------
+policy() {
+  name=$1; want=$2
+  [ "$(vault policy read "$name" 2>/dev/null)" = "$want" ] || {
+    printf '%s' "$want" | vault policy write "$name" - >/dev/null; echo "CHANGED policy $name"; }
+}
+policy booking 'path "secret/data/booking/*" {
+  capabilities = ["read"]
+}'
+policy jenkins 'path "secret/data/jenkins/*" {
+  capabilities = ["read"]
+}'
+
+# --- Kubernetes auth for the booking pods (Vault Agent, commit 24) ----------
+vault auth list -format=json | grep -q '"kubernetes/"' || {
+  vault auth enable kubernetes >/dev/null; echo "CHANGED auth kubernetes/"; }
+# Vault runs in the cluster, so it uses its own service account token and CA.
+vault write auth/kubernetes/config kubernetes_host=https://kubernetes.default.svc:443 >/dev/null
+vault read auth/kubernetes/role/booking >/dev/null 2>&1 || echo "CHANGED kubernetes role booking"
+vault write auth/kubernetes/role/booking \
+  bound_service_account_names='{{ vault_booking_service_accounts | join(",") }}' \
+  bound_service_account_namespaces=booking \
+  token_policies=booking token_ttl={{ vault_booking_token_ttl }} >/dev/null
+
+# --- AppRole for Jenkins (commit 25) ----------------------------------------
+# Fixed role_id and secret_id (kept in the vault-seed Secret), so the Jenkins
+# credential stays valid after Vault restarts and is re-seeded.
+vault auth list -format=json | grep -q '"approle/"' || {
+  vault auth enable approle >/dev/null; echo "CHANGED auth approle/"; }
+vault read auth/approle/role/jenkins >/dev/null 2>&1 || echo "CHANGED approle jenkins"
+vault write auth/approle/role/jenkins \
+  token_policies=jenkins token_ttl={{ vault_jenkins_token_ttl }} token_max_ttl=1h \
+  secret_id_ttl=0 secret_id_num_uses=0 >/dev/null
+vault write auth/approle/role/jenkins/role-id role_id='{{ vault_seed["jenkins-role-id"] }}' >/dev/null
+vault write -format=json auth/approle/role/jenkins/secret-id/lookup \
+    secret_id='{{ vault_seed["jenkins-secret-id"] }}' 2>/dev/null | grep -q '"data"' || {
+  vault write auth/approle/role/jenkins/custom-secret-id \
+    secret_id='{{ vault_seed["jenkins-secret-id"] }}' >/dev/null
+  echo "CHANGED approle jenkins secret_id"; }
+
+# --- Self-check: the AppRole logs in, can read its secret and nothing else ---
+JT=$(vault write -field=token auth/approle/login \
+  role_id='{{ vault_seed["jenkins-role-id"] }}' secret_id='{{ vault_seed["jenkins-secret-id"] }}')
+VAULT_TOKEN=$JT vault kv get -mount=secret booking/db >/dev/null 2>&1 && {
+  echo "ERROR jenkins AppRole can read secret/booking/db" >&2; exit 1; }
+{% if vault_seed["dockerhub-token"] | default('') | length > 0 %}
+VAULT_TOKEN=$JT vault kv get -mount=secret -field=username jenkins/dockerhub >/dev/null
+{% endif %}
+VAULT_TOKEN=$JT vault token revoke -self >/dev/null
+echo "OK"

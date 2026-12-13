@@ -1,0 +1,23 @@
+# Vault in dev mode (README "Pinned versions": hashicorp/vault chart 0.28).
+# Dev mode keeps everything in memory, so this role re-seeds it on every run.
+vault_chart_repo: https://helm.releases.hashicorp.com
+vault_chart_version: 0.28.1        # Vault 1.17.2
+vault_namespace: vault
+vault_kube_context: minikube
+vault_bin_dir: "{{ ansible_env.HOME }}/.local/bin"
+
+# Docker Hub credentials for Jenkins (read by the pipeline from commit 25).
+# Needed once: they are then kept in the vault-seed Secret and re-seeded from
+# there.  DOCKER_USER=<user> DOCKERHUB_TOKEN=<token> ansible-playbook ansible/site.yml
+vault_dockerhub_user: "{{ lookup('env', 'DOCKER_USER') }}"
+vault_dockerhub_token: "{{ lookup('env', 'DOCKERHUB_TOKEN') }}"
+
+# Kubernetes auth role "booking" (Vault Agent in the booking pods, commit 24):
+# which service accounts in namespace booking may read secret/booking/*.
+vault_booking_service_accounts:
+  - booking-api
+  - default          # the chart's pods use it until commit 24 adds booking-api
+vault_booking_token_ttl: 1h
+
+# Jenkins AppRole (commit 25): read-only on secret/jenkins/*.
+vault_jenkins_token_ttl: 20m
