@@ -1,0 +1,215 @@
+# Filebeat DaemonSet (commit 28): ships the booking and guardian pods' log lines
+# to Logstash on the laptop, which parses the JSON and writes app-logs-* to
+# Elasticsearch (elk/, commit 26).
+#
+#   kubectl apply -f k8s/filebeat.yaml        (or: make filebeat)
+#
+# pod stdout ─► /var/log/containers/<pod>_<ns>_<container>-<id>.log on the node
+#             ─► Filebeat (one pod per node, here one) + Kubernetes metadata
+#             ─► host.minikube.internal:5044 (Logstash, Beats input)
+#
+# Only namespaces booking and guardian are read (autodiscover starts inputs for
+# their containers only; other pods' logs are never opened). Filebeat sends each
+# line as it is: Logstash does the JSON parsing (elk/logstash/pipeline.conf).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: filebeat
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: filebeat
+    app.kubernetes.io/part-of: aiops-guardian
+---
+# Read-only: enough for add_kubernetes_metadata to name the pod, its namespace,
+# labels and owning Deployment.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: filebeat
+  labels:
+    app.kubernetes.io/name: filebeat
+    app.kubernetes.io/part-of: aiops-guardian
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, pods, nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: filebeat
+  labels:
+    app.kubernetes.io/name: filebeat
+    app.kubernetes.io/part-of: aiops-guardian
+subjects:
+  - kind: ServiceAccount
+    name: filebeat
+    namespace: monitoring
+roleRef:
+  kind: ClusterRole
+  name: filebeat
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: filebeat-config
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: filebeat
+    app.kubernetes.io/part-of: aiops-guardian
+data:
+  filebeat.yml: |
+    # Autodiscover: Filebeat watches the Kubernetes API and starts one input
+    # per container only once it knows the pod. Every line therefore carries
+    # kubernetes.namespace / pod / container, including lines read right after
+    # a Filebeat restart (a plain input with add_kubernetes_metadata sends its
+    # first batch before the pod cache is loaded, without that metadata).
+    filebeat.autodiscover:
+      providers:
+        - type: kubernetes
+          node: ${NODE_NAME}
+          templates:
+            - condition:
+                or:
+                  - equals:
+                      kubernetes.namespace: booking
+                  - equals:
+                      kubernetes.namespace: guardian
+              config:
+                - type: filestream
+                  # One input per container; a stable id lets the registry
+                  # resume where it stopped after a Filebeat restart.
+                  id: container-${data.kubernetes.container.id}
+                  paths:
+                    - /var/log/containers/*-${data.kubernetes.container.id}.log
+                  # Every file in /var/log/containers is a symlink (into
+                  # /var/log/pods, and from there into /var/lib/docker/containers).
+                  # filestream skips symlinks unless told otherwise.
+                  prospector.scanner.symlinks: true
+                  prospector.scanner.check_interval: 2s
+                  parsers:
+                    # Unwrap the container runtime's own format (Docker's JSON
+                    # lines or CRI text) back to the line the app printed.
+                    - container: ~
+
+    processors:
+      # Filebeat bookkeeping nobody filters on in Kibana.
+      - drop_fields:
+          fields: [agent.ephemeral_id, agent.id, agent.version, ecs, input, log.offset,
+                   kubernetes.node.uid, kubernetes.namespace_uid, kubernetes.pod.uid]
+          ignore_missing: true
+
+    # Send within ~1 s of reading instead of waiting to fill a batch, so lines
+    # reach Kibana well inside the 30 s the guide asks for.
+    queue.mem:
+      flush.timeout: 1s
+
+    output.logstash:
+      hosts: ["${LOGSTASH_HOST}:5044"]
+
+    # Stats API for checks: curl localhost:5066/stats inside the pod.
+    http.enabled: true
+    http.host: 0.0.0.0
+    http.port: 5066
+
+    logging.level: info
+    logging.metrics.enabled: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: filebeat
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: filebeat
+    app.kubernetes.io/part-of: aiops-guardian
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: filebeat
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: filebeat
+        app.kubernetes.io/part-of: aiops-guardian
+      annotations:
+        # Restart the pod when the config changes: kubectl apply alone would not.
+        checksum/config: "commit-28-v3"
+    spec:
+      serviceAccountName: filebeat
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: filebeat
+          image: docker.elastic.co/beats/filebeat:8.15.3
+          args: ["-c", "/etc/filebeat.yml", "-e", "--strict.perms=false"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            # Minikube adds this name for the laptop to the cluster's DNS.
+            - name: LOGSTASH_HOST
+              value: host.minikube.internal
+          securityContext:
+            runAsUser: 0          # the node's log files are owned by root
+          ports:
+            - name: stats
+              containerPort: 5066
+          livenessProbe:
+            httpGet:
+              path: /
+              port: stats
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 200Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/filebeat.yml
+              subPath: filebeat.yml
+              readOnly: true
+            - name: data              # registry: which lines were already sent
+              mountPath: /usr/share/filebeat/data
+            - name: varlogcontainers
+              mountPath: /var/log/containers
+              readOnly: true
+            - name: varlogpods        # /var/log/containers/* are symlinks into here
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: dockercontainers  # ...and with the Docker runtime, from there into here
+              mountPath: /var/lib/docker/containers
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: filebeat-config
+        - name: data
+          hostPath:
+            # Survives pod restarts, so a restarted Filebeat does not resend old lines.
+            path: /var/lib/filebeat-data
+            type: DirectoryOrCreate
+        - name: varlogcontainers
+          hostPath:
+            path: /var/log/containers
+        - name: varlogpods
+          hostPath:
+            path: /var/log/pods
+        - name: dockercontainers
+          hostPath:
+            path: /var/lib/docker/containers

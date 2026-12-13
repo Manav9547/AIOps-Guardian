@@ -113,6 +113,64 @@ If it is not open: check a host firewall (`sudo ufw status`; allow 5044 from
 `192.168.49.0/24`). If it still fails, the guide's fallback is to run
 Logstash inside the cluster and keep Elasticsearch and Kibana on the host.
 
+## Filebeat in the cluster (commit 28)
+
+`k8s/filebeat.yaml` runs Filebeat 8.15.3 as a DaemonSet in namespace
+`monitoring`. It reads the container logs of namespaces **booking** and
+**guardian** only, adds `kubernetes.namespace`, `kubernetes.pod.name` and
+`kubernetes.container.name`, and sends every line unchanged to Logstash, which
+parses the JSON.
+
+```bash
+make filebeat        # kubectl apply -f k8s/filebeat.yaml, waits for the rollout
+```
+
+How it is set up, and why:
+
+| Setting | Why |
+|---|---|
+| Autodiscover (`kubernetes` provider), one `filestream` input per container | Every line carries pod metadata, even right after a Filebeat restart. A plain input with `add_kubernetes_metadata` sent its first batch before the pod cache had loaded, without namespace or pod. |
+| `prospector.scanner.symlinks: true` | Every file in `/var/log/containers` is a symlink. Without this, filestream opens no files at all. |
+| Mounts `/var/log/containers`, `/var/log/pods`, `/var/lib/docker/containers` | The symlinks lead through `/var/log/pods` to Docker's own log files (Minikube's runtime is Docker). |
+| Registry on the node (`/var/lib/filebeat-data`) | A restarted Filebeat continues where it stopped and does not resend old lines. |
+| `queue.mem.flush.timeout: 1s` | Lines leave within about a second instead of waiting for a full batch. |
+
+### Checks ("done when" for commit 28)
+
+```bash
+# Filebeat is connected and sending, with no failures:
+kubectl -n monitoring logs ds/filebeat | grep 'Connection to backoff'   # ... established
+kubectl -n monitoring exec ds/filebeat -- curl -s localhost:5066/stats \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["libbeat"]["output"]["events"])'
+
+# A request appears in Elasticsearch within seconds, fields parsed:
+U=http://$(minikube ip):30080; RID=check-$(date +%s)
+curl -s -o /dev/null "$U/search?origin=delhi" -H "X-Request-ID: $RID"
+sleep 5
+curl -s "localhost:9200/app-logs-*/_search?q=request_id:$RID&size=1" | python3 -m json.tool \
+  | grep -E '"(level|component|endpoint|status|latency_ms|request_id|namespace)"'
+```
+
+In Kibana (data view `app-logs-*`), search `request_id : "<RID>"`: one
+document per request, with `level`, `endpoint`, `status`, `latency_ms` as
+separate fields and `kubernetes.namespace : booking`.
+
+Measured on the 5 GB VM: a request reached Logstash, parsed, in 1.6 to 3.4 s.
+Lines from `vault-agent-init` and Postgres are plain text and arrive tagged
+`not_json`, as expected. Every `booking-api` line is parsed.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Filebeat log: `Failed to connect to backoff(async(tcp://host.minikube.internal:5044)) ... connection refused` | Logstash not running on the laptop | `docker compose -f elk/docker-compose.yml up -d --wait`. Filebeat keeps the lines and sends them once it connects. |
+| `curl localhost:5066/inputs/` shows no `container-...` inputs | No running pods in booking or guardian, or Filebeat cannot list pods | `kubectl -n booking get pods`; `kubectl -n monitoring logs ds/filebeat \| grep -i forbidden` |
+| Documents without `kubernetes.namespace` | Old version of `k8s/filebeat.yaml` (without autodiscover) | `make filebeat` with the current file |
+| The same lines arrive twice after an upgrade of `k8s/filebeat.yaml` | The input ids changed, so the registry started over | One-off; nothing to fix |
+
+**Memory.** Minikube plus the full ELK stack does not fit on a 5 GB VM: during
+testing the VM ran out of memory and rebooted. On a small machine, stop ELK
+when you are not working on logs (`docker compose -f elk/docker-compose.yml stop`;
+it then also stays stopped across reboots), or give the VM 10 GB or more.
+
 ## Kibana
 
 <http://localhost:5601> → **Discover**, data view **app-logs** (created by
