@@ -6,6 +6,11 @@ vault_namespace: vault
 vault_kube_context: minikube
 vault_bin_dir: "{{ ansible_env.HOME }}/.local/bin"
 
+# Linux: expose Vault on this NodePort of the Minikube IP, so Jenkins on the
+# same machine reads its credentials there (commit 25). 0 = ClusterIP only:
+# on macOS/Windows the Minikube IP is not reachable, use `make vault-forward`.
+vault_nodeport: "{{ 30820 if ansible_system == 'Linux' else 0 }}"
+
 # Docker Hub credentials for Jenkins (read by the pipeline from commit 25).
 # Needed once: they are then kept in the vault-seed Secret and re-seeded from
 # there.  DOCKER_USER=<user> DOCKERHUB_TOKEN=<token> ansible-playbook ansible/site.yml

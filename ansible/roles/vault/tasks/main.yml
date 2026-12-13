@@ -136,13 +136,38 @@
 
 # ---------------------------------------------------------------- install
 
-- name: Check the installed Vault release
+- name: Work out the Vault chart values
+  ansible.builtin.set_fact:
+    vault_values:
+      server:
+        dev:
+          enabled: true
+          devRootToken: "{{ vault_seed['root-token'] }}"
+        # Linux: NodePort, so Jenkins on this machine reaches Vault on the
+        # Minikube IP (commit 25). macOS/Windows: ClusterIP + make vault-forward.
+        service: "{{ {'type': 'NodePort', 'nodePort': vault_nodeport | int} if vault_nodeport | int > 0 else {'type': 'ClusterIP'} }}"
+        resources:
+          requests: { cpu: 50m, memory: 128Mi }
+          limits: { memory: 256Mi }
+      injector:
+        enabled: true     # Vault Agent for the booking pods (commit 24)
+        resources:
+          requests: { cpu: 25m, memory: 64Mi }
+          limits: { memory: 128Mi }
+  no_log: true
+
+- name: Read the installed Vault release and its values
   ansible.builtin.command:
-    argv: "{{ vault_helm + ['list', '-n', vault_namespace, '--filter', '^vault$', '-o', 'json'] }}"
+    argv: "{{ vault_helm + item }}"
+  loop:
+    - [list, -n, "{{ vault_namespace }}", --filter, ^vault$, -o, json]
+    - [get, values, vault, -n, "{{ vault_namespace }}", -o, json]
   register: vault_release
   changed_when: false
+  failed_when: false
+  no_log: true     # the values hold the root token
 
-- name: Install Vault in dev mode (chart version from defaults)
+- name: Install or update Vault in dev mode (chart version from defaults)
   ansible.builtin.command:
     argv: "{{ vault_helm + ['upgrade', '--install', 'vault', 'vault',
                             '--repo', vault_chart_repo, '--version', vault_chart_version,
@@ -150,24 +175,11 @@
                             '--wait', '--timeout', '10m'] }}"
     # Values on stdin, so the root token is not on the command line.
     stdin: "{{ vault_values | to_json }}"
-  vars:
-    vault_values:
-      server:
-        dev:
-          enabled: true
-          devRootToken: "{{ vault_seed['root-token'] }}"
-        resources:
-          requests: { cpu: 50m, memory: 128Mi }
-          limits: { memory: 256Mi }
-      injector:
-        enabled: true     # Vault Agent sidecars for the booking pods (commit 24)
-        resources:
-          requests: { cpu: 25m, memory: 64Mi }
-          limits: { memory: 128Mi }
   when: >-
-    (vault_release.stdout | from_json | selectattr('status', 'eq', 'deployed')
+    (vault_release.results[0].stdout | default('[]', true) | from_json
+     | selectattr('status', 'eq', 'deployed')
      | selectattr('chart', 'eq', 'vault-' ~ vault_chart_version) | list | length == 0)
-    or vault_seed_old['root-token'] | default('') != vault_seed['root-token']
+    or (vault_release.results[1].stdout | default('{}', true) | from_json) != vault_values
   changed_when: true
   no_log: true
 

@@ -114,22 +114,37 @@ start by themselves.
 | No `vault-agent-init` in the pod at all | Injector not running, or the pod was created before it was | `kubectl -n vault get pods` (injector must be `1/1`), then `kubectl -n booking rollout restart deploy/booking-api` |
 | App log: `secret file /vault/secrets/db is not valid JSON` | Vault template annotation changed | Check the `agent-inject-template-*` annotations in `helm/booking/templates/deployment.yaml` |
 
-## Jenkins AppRole ids (commit 25)
+## Jenkins (commit 25)
+
+Jenkins holds only the AppRole `jenkins` (credential `vault-approle`) and
+reads the Docker Hub login from `secret/jenkins/dockerhub` at build time with
+`ci/vault-kv.sh`. Setup: section 10 of [setup-jenkins.md](setup-jenkins.md).
 
 ```bash
 kubectl -n vault get secret vault-seed -o jsonpath='{.data.jenkins-role-id}'   | base64 -d; echo
 kubectl -n vault get secret vault-seed -o jsonpath='{.data.jenkins-secret-id}' | base64 -d; echo
 ```
 
-## UI and CLI from the host
+## Reaching Vault from the host
+
+| Host | Address | How |
+|---|---|---|
+| Linux | `http://$(minikube ip):30820` | The vault role makes the Vault Service a NodePort (`vault_nodeport`) |
+| macOS / Windows | `http://127.0.0.1:8200` | `make vault-forward` (keep it running): the Minikube IP is not reachable from the host with Docker Desktop |
+
+The UI is at that address. Sign in with the root token:
 
 ```bash
-kubectl -n vault port-forward svc/vault 8200:8200
-# http://localhost:8200, sign in with the root token:
 kubectl -n vault get secret vault-seed -o jsonpath='{.data.root-token}' | base64 -d; echo
 ```
 
-Commit 25 adds `make vault-forward` for this.
+A test as Jenkins would do it (prints the Docker Hub user):
+
+```bash
+export VAULT_ROLE_ID=$(kubectl -n vault get secret vault-seed -o jsonpath='{.data.jenkins-role-id}' | base64 -d)
+export VAULT_SECRET_ID=$(kubectl -n vault get secret vault-seed -o jsonpath='{.data.jenkins-secret-id}' | base64 -d)
+make vault-dockerhub-user          # macOS/Windows: add VAULT_ADDR=http://127.0.0.1:8200
+```
 
 ## Troubleshooting
 
