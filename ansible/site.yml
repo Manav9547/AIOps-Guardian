@@ -4,8 +4,10 @@
 #
 # Smaller machine:  ansible-playbook ansible/site.yml -e minikube_memory_mb=4096
 # One role only:    ansible-playbook ansible/site.yml --tags minikube
+# Deploys DOCKER_USER's booking-api image on a first install:
+#                   DOCKER_USER=<user> ansible-playbook ansible/site.yml
 #
-# Later commits add the app (22), vault (23), elk (27) and monitoring (29) roles.
+# Later commits add the vault (23), elk (27) and monitoring (29) roles.
 - name: AIOps Guardian local platform
   hosts: local
   gather_facts: true
@@ -13,3 +15,5 @@
   roles:
     - role: minikube
       tags: [minikube]
+    - role: app
+      tags: [app]

@@ -1,0 +1,26 @@
+# Namespaces from the implementation guide: app and Postgres, guardian,
+# Prometheus, Vault. Later roles and charts install into them.
+app_namespaces:
+  - booking
+  - guardian
+  - monitoring
+  - vault
+
+# Docker Hub account whose <user>/booking-api images are deployed.
+# Set it with:  DOCKER_USER=<user> ansible-playbook ansible/site.yml
+#          or:  ansible-playbook ansible/site.yml -e app_docker_user=<user>
+app_docker_user: "{{ lookup('env', 'DOCKER_USER') }}"
+
+# Image tag for the first install. Empty = the newest commit on the current
+# branch (first-parent history) that has an image on Docker Hub. Jenkins pushes
+# one per build of main; `latest` is never deployed.
+app_image_tag: ""
+app_image_search_depth: 30
+
+# After the first install Jenkins owns deploys (make deploy-booking), so the
+# role leaves an existing release alone. true = deploy again anyway.
+app_redeploy: false
+
+app_kube_context: minikube
+app_bin_dir: "{{ ansible_env.HOME }}/.local/bin"
+app_repo_dir: "{{ playbook_dir | dirname }}"

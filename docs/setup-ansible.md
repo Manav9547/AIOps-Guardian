@@ -3,17 +3,20 @@
 One command builds the local platform:
 
 ```bash
-ansible-playbook ansible/site.yml      # from the repository root
+DOCKER_USER=<dockerhub-user> ansible-playbook ansible/site.yml    # from the repository root
 ```
 
-For now (commit 18) that installs the pinned `minikube`, `kubectl` and `helm`
-into `~/.local/bin`, starts Minikube (Docker driver, 4 CPUs, 8 GB,
-Kubernetes v1.31.0) with the **metrics-server** addon, and waits until
-`kubectl top nodes` shows live CPU and memory. Later commits add the app (22),
-Vault (23), ELK (27) and monitoring (29) roles to the same playbook.
+It runs these roles in order:
 
-It needs no sudo, and running it again is safe: a running cluster is left
-alone.
+| Role | Commit | Does |
+|---|---|---|
+| `minikube` | 18 | Installs the pinned `minikube`, `kubectl` and `helm` into `~/.local/bin`, starts Minikube (Docker driver, 4 CPUs, 8 GB, Kubernetes v1.31.0) with the **metrics-server** addon, and waits until `kubectl top nodes` shows live CPU and memory |
+| `app` | 22 | Creates the namespaces `booking`, `guardian`, `monitoring` and `vault`, does the **first install** of the booking release, and checks `/health` (section 5) |
+
+Later commits add the Vault (23), ELK (27) and monitoring (29) roles.
+
+It needs no sudo, and running it again is safe: a running cluster and an
+installed release are left alone.
 
 ## 1. Requirements
 
@@ -51,8 +54,13 @@ Only `ansible-core` is needed: the playbook uses built-in modules only.
 
 ```bash
 cd ~/AIOps-Guardian
-ansible-playbook ansible/site.yml
+DOCKER_USER=<dockerhub-user> ansible-playbook ansible/site.yml
 ```
+
+`DOCKER_USER` is the Docker Hub account whose `booking-api` images Jenkins
+pushes (section 10 of [setup-jenkins.md](setup-jenkins.md)). Add
+`export DOCKER_USER=<dockerhub-user>` to `~/.bashrc` to stop typing it.
+Only one role: `--tags minikube` or `--tags app`.
 
 The first run downloads about 1 GB (Minikube's node image and Kubernetes) and
 takes 5 to 10 minutes. It ends with:
@@ -90,6 +98,41 @@ kubectl top nodes                  # live CPU and memory
 helm version --short               # v3.16.4
 ```
 
+## 5. The app role (commit 22)
+
+On a **first install** (no `booking` release yet) the role:
+
+1. Picks the image: the newest commit on your current branch that has a
+   `<DOCKER_USER>/booking-api:<sha>` tag on Docker Hub. Jenkins pushes one for
+   every build of `main`, so on an up-to-date `main` that is usually `HEAD`.
+   `latest` is never deployed. To choose yourself: `-e app_image_tag=<sha>`.
+2. Runs `make deploy-booking` (the same target as the Jenkins deploy stage),
+   with `DEPLOY_BY=ansible` and the context pinned to `minikube`.
+3. Checks that `/health` answers 200.
+
+It ends with:
+
+```
+TASK [app : Booking API is up]
+ok: [localhost] =>
+    msg:
+    - Installed <user>/booking-api:9b51b3f21f37
+    - 'App:         http://192.168.49.2:30080'
+    - 'Chaos panel: http://192.168.49.2:30080/chaos'
+```
+
+If the release **already exists**, the role leaves it alone, because Jenkins
+deploys every push to `main` from then on. It still checks `/health`. To
+deploy again anyway: `-e app_redeploy=true`.
+
+Check ("done when" for commit 22: a fresh machine gets a running app):
+
+```bash
+kubectl get ns booking guardian monitoring vault
+kubectl -n booking get pods,hpa          # 2 booking-api pods, booking-postgres-0, HPA 2..6
+curl http://$(minikube ip):30080/health  # {"status":"ok","db":"ok"}
+```
+
 ## Everyday use
 
 | Task | Command |
@@ -98,6 +141,20 @@ helm version --short               # v3.16.4
 | Start it again | `ansible-playbook ansible/site.yml` (or `minikube start`) |
 | Change CPUs or memory | `minikube delete`, then run the playbook again |
 | Throw it away completely | `minikube delete` |
+| Reinstall the app from scratch | see "Start the app from scratch" below |
+
+### Start the app from scratch
+
+Minikube's storage keeps Postgres's files on the node even after the volume
+and namespace are deleted, and a new install would reuse them with a new,
+non-matching password. So remove the data too:
+
+```bash
+helm uninstall booking -n booking
+kubectl delete namespace booking
+minikube ssh -- sudo rm -rf /tmp/hostpath-provisioner/booking
+DOCKER_USER=<dockerhub-user> ansible-playbook ansible/site.yml --tags app
+```
 
 ## Troubleshooting
 
@@ -110,3 +167,8 @@ helm version --short               # v3.16.4
 | Message that the cluster kept its old size | A cluster from an earlier run exists | `minikube delete`, run the playbook again |
 | `kubectl top nodes`: `metrics not available yet` after the retries | metrics-server slow on a busy machine | Run the playbook again; it only waits, nothing is redone |
 | `minikube start` fails with `PROVIDER_DOCKER_NOT_RUNNING` | Docker stopped | `sudo systemctl start docker` |
+| `Connection failure: The read operation timed out` on an install task | Slow network (tasks already retry 3 times) | Run the playbook again |
+| `Set the Docker Hub account whose booking-api images to deploy` | `DOCKER_USER` not set | `DOCKER_USER=<user> ansible-playbook ansible/site.yml` |
+| `None of the last 30 commits on this branch has an image` | Jenkins has not pushed an image for this branch's recent commits | Let Jenkins build `main` once, or `-e app_image_tag=<a tag from Docker Hub>` |
+| `deploy-booking` fails with `context deadline exceeded`; pods in `CrashLoopBackOff`; Postgres log says `password authentication failed for user "booking"` | Old Postgres data reused after deleting the namespace | "Start the app from scratch" above |
+| `cannot read the HPA floor, not deploying` | Cluster not reachable | `minikube status`; run the playbook again (it starts the cluster) |

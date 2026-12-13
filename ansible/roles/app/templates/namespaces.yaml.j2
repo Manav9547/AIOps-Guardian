@@ -1,0 +1,10 @@
+{% for ns in app_namespaces %}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: aiops-guardian
+    app.kubernetes.io/managed-by: ansible
+{% endfor %}
