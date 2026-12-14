@@ -212,3 +212,46 @@ and the guardian chart's ConfigMap:
 ```bash
 GUARDIAN_PROM_URL=http://$(minikube ip):30090 GUARDIAN_ADMIN_TOKEN=... .venv/bin/python -m guardian.main
 ```
+
+## Blocked versions (commit 40)
+
+After a real rollback, the guardian adds the image tag it rolled back from
+(`result.bad_tag`) to the ConfigMap **`booking/blocked-versions`**. The pipeline
+refuses to deploy those tags (commit 41). This also happens when helm failed
+half-way, because the diagnosis says the tag is bad. A dry-run blocks nothing.
+
+The ConfigMap has one key per blocked tag. Its value is a JSON record:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blocked-versions
+  namespace: booking
+  labels: {app.kubernetes.io/managed-by: guardian, app.kubernetes.io/part-of: aiops-guardian}
+data:
+  0badc0ffee00: '{"blocked_at": "2026-12-11T10:42:07Z", "by": "guardian", "diagnosis": "bad_release", "revision": 7, "rolled_back_to": "a1b2c3d4e5f6"}'
+```
+
+- **Created by the guardian on the first block.** It is not part of the booking
+  Helm release, so a `helm rollback` can never roll the list back.
+- **Adding a tag is one patch.** There is no read-modify-write, and the
+  guardian's Role allows `get`, `patch` and `create` on ConfigMaps in `booking`.
+- **`latest` and `dev` are never blocked.** They name no single build, and
+  blocking one would stop every later deploy.
+- **A failure to block does not fail the rollback.** The reason is in the
+  action's `steps`, and the decision-log line has `"blocked": true` only when
+  the tag was blocked.
+
+To check a tag (for commit 41), look up its key. It is empty when the tag is not blocked:
+
+```bash
+kubectl -n booking get configmap blocked-versions -o "jsonpath={.data['$TAG']}" 2>/dev/null
+```
+
+List or unblock tags, for example after a wrong diagnosis:
+
+```bash
+python -m guardian.actions blocked
+python -m guardian.actions unblock 0badc0ffee00 --apply      # without --apply: dry-run
+```

@@ -241,8 +241,9 @@ class Guardian:
         result = "ok" if r.ok else "failed"
         level = "INFO" if r.ok else "ERROR"
         extra = {k: v for k, v in {
-            "bad_tag": r.bad_tag, "good_tag": r.good_tag, "revision_from": r.revision_from,
-            "revision_to": r.revision_to, "floor": r.floor, "pods": r.pods or None, "steps": r.steps or None,
+            "bad_tag": r.bad_tag, "blocked": r.blocked or None, "good_tag": r.good_tag,
+            "revision_from": r.revision_from, "revision_to": r.revision_to, "floor": r.floor,
+            "pods": r.pods or None, "steps": r.steps or None,
         }.items() if v is not None}
         self.log.emit(
             "action", f"{d.label} -> {r.action} ({result}{', dry-run' if r.dry_run else ''}): {r.detail}",

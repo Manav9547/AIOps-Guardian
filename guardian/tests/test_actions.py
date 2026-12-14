@@ -28,6 +28,8 @@ class FakeKube:
             for i, n in enumerate(pods, 1)
         ]
         self.patches: list[tuple[str, dict]] = []
+        self.configmaps = {}
+        self.created: list[dict] = []
 
     # AutoscalingV2Api
     def read_namespaced_horizontal_pod_autoscaler(self, name, ns):
@@ -41,10 +43,40 @@ class FakeKube:
     def patch_namespaced_deployment(self, name, ns, body):
         self.patches.append(("deployment", body))
 
+    # CoreV1Api: ConfigMaps (blocked-versions, commit 40), like the API server:
+    # patch on a missing one is a 404, a null value deletes the key.
+    configmaps: dict[tuple[str, str], dict[str, str]]
+    cm_error: Exception | None = None
+
+    def read_namespaced_config_map(self, name, ns):
+        if (ns, name) not in self.configmaps:
+            raise NotFound()
+        return NS(data=dict(self.configmaps[(ns, name)]))
+
+    def patch_namespaced_config_map(self, name, ns, body):
+        if self.cm_error:
+            raise self.cm_error
+        if (ns, name) not in self.configmaps:
+            raise NotFound()
+        data = self.configmaps[(ns, name)]
+        for k, v in body["data"].items():
+            if v is None:
+                data.pop(k, None)
+            else:
+                data[k] = v
+
+    def create_namespaced_config_map(self, ns, body):
+        self.created.append(body)
+        self.configmaps[(ns, body["metadata"]["name"])] = dict(body["data"])
+
     # CoreV1Api
     def list_namespaced_pod(self, ns, label_selector):
         assert label_selector == "app.kubernetes.io/name=booking-api"
         return NS(items=self.pods)
+
+
+class NotFound(Exception):
+    status, reason = 404, "Not Found"
 
 
 class FakeAdmin:
@@ -334,3 +366,95 @@ def test_after_a_failed_rollback_the_newest_revision_counts_as_current():
     a, *_ = make(helm=helm)
     r = a.rollback(dry_run=False)
     assert r.ok and (r.revision_from, r.revision_to, r.bad_tag) == (3, 1, "bad")
+
+
+# --- blocked versions (commit 40) -------------------------------------------------------
+
+
+def blocked(kube):
+    return {tag: json.loads(v) for tag, v in kube.configmaps.get(("booking", "blocked-versions"), {}).items()}
+
+
+def test_rollback_lists_the_bad_tag_in_blocked_versions():
+    helm = FakeHelm([(1, "superseded", "a1b2c3d4e5f6"), (2, "deployed", "0badc0ffee00")])
+    a, kube, _, _ = make(helm=helm)
+    r = a.apply("bad_release", dry_run=False)
+    assert r.ok and r.blocked and r.bad_tag == "0badc0ffee00"
+    entry = blocked(kube)["0badc0ffee00"]
+    assert entry == {"blocked_at": "2025-12-06T05:46:40Z", "by": "guardian", "diagnosis": "bad_release",
+                     "revision": 2, "rolled_back_to": "a1b2c3d4e5f6"}
+    assert "blocked 0badc0ffee00 in booking/blocked-versions" in r.detail
+
+
+def test_the_configmap_is_created_once_then_patched():
+    a, kube, _, _ = make()
+    a.block_tag("bbb", label="bad_release")
+    a.block_tag("ccc", label="memory_leak")
+    assert len(kube.created) == 1
+    meta = kube.created[0]["metadata"]
+    assert meta["name"] == "blocked-versions" and meta["labels"]["app.kubernetes.io/managed-by"] == "guardian"
+    assert "helm.sh/chart" not in meta["labels"]  # not in the booking release: a rollback cannot undo it
+    assert set(blocked(kube)) == {"bbb", "ccc"}
+
+
+def test_leak_soon_after_a_deploy_rolls_back_and_blocks():
+    a, kube, _, _ = make()
+    r = a.apply("memory_leak", dry_run=False, since_deploy_s=120)
+    assert r.action == "rollback" and r.blocked
+    assert blocked(kube)["bbb"]["diagnosis"] == "memory_leak"
+
+
+def test_failed_helm_rollback_still_blocks_the_tag():
+    a, kube, _, _ = make(helm=FakeHelm([(1, "superseded", "aaa"), (2, "deployed", "bbb")], rollback_rc=1))
+    r = a.apply("bad_release", dry_run=False)
+    assert not r.ok and r.rolled_back and r.blocked
+    assert "bbb" in blocked(kube)
+
+
+def test_dry_run_rollback_blocks_nothing():
+    a, kube, _, _ = make()
+    r = a.apply("bad_release", dry_run=True)
+    assert r.ok and not r.blocked and kube.configmaps == {}
+    assert r.detail.endswith("and block bbb")
+
+
+def test_a_failure_to_block_does_not_fail_the_rollback():
+    a, kube, _, _ = make()
+    kube.configmaps[("booking", "blocked-versions")] = {}
+    kube.cm_error = RuntimeError("connection reset")
+    r = a.apply("bad_release", dry_run=False)
+    assert r.ok and r.rolled_back and not r.blocked
+    assert r.steps[-1] == "could not block bbb: connection reset"
+
+
+@pytest.mark.parametrize("tag", ["latest", "dev", None])
+def test_tags_that_name_no_single_build_are_never_blocked(tag):
+    a, kube, _, _ = make()
+    with pytest.raises(ActionError, match="names no single build"):
+        a.block_tag(tag, label="bad_release")
+    assert kube.configmaps == {}
+
+
+def test_blocked_tags_and_unblock():
+    a, kube, _, _ = make()
+    assert a.blocked_tags() == {}  # no ConfigMap yet
+    a.block_tag("bbb", label="bad_release", revision=2, good_tag="aaa")
+    kube.configmaps[("booking", "blocked-versions")]["by-hand"] = "added with kubectl"
+    assert a.blocked_tags()["bbb"]["rolled_back_to"] == "aaa"
+    assert a.blocked_tags()["by-hand"] == {"raw": "added with kubectl"}
+
+    assert a.unblock("bbb", dry_run=True).detail == "would unblock bbb" and "bbb" in a.blocked_tags()
+    assert a.unblock("bbb", dry_run=False).ok and "bbb" not in a.blocked_tags()
+    assert not a.unblock("bbb", dry_run=False).ok  # not blocked any more
+
+
+def test_cli_lists_blocked_tags(monkeypatch, capsys):
+    from guardian import actions as mod
+
+    a, kube, _, _ = make()
+    a.block_tag("bbb", label="bad_release")
+    monkeypatch.setattr(mod, "Actions", lambda: a)
+    assert mod.main(["blocked"]) == 0
+    assert "bbb" in json.loads(capsys.readouterr().out)
+    assert mod.main(["unblock", "bbb", "--apply"]) == 0
+    assert a.blocked_tags() == {}
