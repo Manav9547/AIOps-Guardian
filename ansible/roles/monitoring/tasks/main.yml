@@ -1,0 +1,116 @@
+# Commit 29: Prometheus in namespace monitoring. It scrapes
+#   - cAdvisor on every node (job kubernetes-nodes-cadvisor): container CPU and
+#     memory, which the guardian uses because the CPU hog runs in a child
+#     process the app's own metrics would miss;
+#   - every pod annotated prometheus.io/scrape: "true" (job kubernetes-pods):
+#     the booking API's /metrics once commit 30 adds the annotations.
+# It keeps 6 hours of data. Only the Prometheus server is installed: restarts
+# and deploy times come from the Kubernetes API, not from kube-state-metrics.
+
+- name: Set kubectl and helm commands for this role
+  ansible.builtin.set_fact:
+    monitoring_kubectl: ["{{ monitoring_bin_dir }}/kubectl", --context, "{{ monitoring_kube_context }}"]
+    monitoring_helm: ["{{ monitoring_bin_dir }}/helm", --kube-context, "{{ monitoring_kube_context }}"]
+    # Prometheus' HTTP API through the Kubernetes API server's service proxy:
+    # works from any host, no NodePort or port-forward needed.
+    monitoring_api: /api/v1/namespaces/{{ monitoring_namespace }}/services/{{ monitoring_release }}-server:http/proxy/api/v1
+
+- name: Work out the Prometheus chart values
+  ansible.builtin.set_fact:
+    monitoring_values:
+      server:
+        global:
+          scrape_interval: "{{ monitoring_scrape_interval }}"
+          evaluation_interval: "{{ monitoring_scrape_interval }}"
+          scrape_timeout: 10s
+        retention: "{{ monitoring_retention }}"
+        persistentVolume:
+          enabled: true
+          size: "{{ monitoring_storage }}"
+        resources:
+          requests: { cpu: 100m, memory: 256Mi }
+          limits: { memory: 768Mi }
+        service: "{{ {'type': 'NodePort', 'nodePort': monitoring_nodeport | int} if monitoring_nodeport | int > 0 else {'type': 'ClusterIP'} }}"
+      # Not needed: no alerting (the guardian acts itself), no host metrics, no
+      # pushed metrics, and restarts / deploy times come from the Kubernetes API.
+      alertmanager: { enabled: false }
+      kube-state-metrics: { enabled: false }
+      prometheus-node-exporter: { enabled: false }
+      prometheus-pushgateway: { enabled: false }
+
+- name: Create the monitoring namespace
+  ansible.builtin.command:
+    argv: "{{ monitoring_kubectl + ['apply', '-f', '-'] }}"
+    stdin: |
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: {{ monitoring_namespace }}
+        labels:
+          app.kubernetes.io/part-of: aiops-guardian
+  register: monitoring_ns
+  changed_when: monitoring_ns.stdout is search('created|configured')
+
+- name: Read the installed Prometheus release and its values
+  ansible.builtin.command:
+    argv: "{{ monitoring_helm + item }}"
+  loop:
+    - [list, -n, "{{ monitoring_namespace }}", --filter, "^{{ monitoring_release }}$", -o, json]
+    - [get, values, "{{ monitoring_release }}", -n, "{{ monitoring_namespace }}", -o, json]
+  register: monitoring_release_info
+  changed_when: false
+  failed_when: false
+
+- name: Install or update Prometheus (chart version from defaults)
+  ansible.builtin.command:
+    argv: "{{ monitoring_helm + ['upgrade', '--install', monitoring_release, 'prometheus',
+                                 '--repo', monitoring_chart_repo, '--version', monitoring_chart_version,
+                                 '-n', monitoring_namespace, '--values', '-',
+                                 '--wait', '--timeout', '10m'] }}"
+    stdin: "{{ monitoring_values | to_json }}"
+  when: >-
+    (monitoring_release_info.results[0].stdout | default('[]', true) | from_json
+     | selectattr('status', 'eq', 'deployed')
+     | selectattr('chart', 'eq', 'prometheus-' ~ monitoring_chart_version) | list | length == 0)
+    or (monitoring_release_info.results[1].stdout | default('{}', true) | from_json) != monitoring_values
+  changed_when: true
+
+- name: Wait for the Prometheus server
+  ansible.builtin.command:
+    argv: "{{ monitoring_kubectl + ['-n', monitoring_namespace, 'rollout', 'status',
+                                    'deployment/' ~ monitoring_release ~ '-server', '--timeout=300s'] }}"
+  changed_when: false
+
+# Right after an install no target has been scraped yet (health "unknown").
+- name: Wait until cAdvisor is scraped (job kubernetes-nodes-cadvisor UP)
+  ansible.builtin.command:
+    argv: "{{ monitoring_kubectl + ['get', '--raw', monitoring_api ~ '/targets?state=active'] }}"
+  register: monitoring_targets
+  until: >-
+    monitoring_targets.rc == 0 and
+    (monitoring_targets.stdout | from_json).data.activeTargets
+    | selectattr('labels.job', 'eq', 'kubernetes-nodes-cadvisor')
+    | selectattr('health', 'eq', 'up') | list | length > 0
+  retries: "{{ (monitoring_targets_timeout | int / 10) | int }}"
+  delay: 10
+  changed_when: false
+
+- name: Read the retention Prometheus runs with
+  ansible.builtin.command:
+    argv: "{{ monitoring_kubectl + ['get', '--raw', monitoring_api ~ '/status/flags'] }}"
+  register: monitoring_flags
+  changed_when: false
+
+- name: Prometheus is up
+  ansible.builtin.debug:
+    msg: >-
+      {%- set out = ['Retention: ' ~ (monitoring_flags.stdout | from_json).data['storage.tsdb.retention.time']
+                     ~ ', scrape interval ' ~ monitoring_scrape_interval, 'Targets, job: up/total'] -%}
+      {%- for job, ts in (monitoring_targets.stdout | from_json).data.activeTargets | groupby('labels.job') -%}
+      {%-   set _ = out.append('  ' ~ job ~ ': ' ~ (ts | selectattr('health', 'eq', 'up') | list | length)
+                               ~ '/' ~ (ts | length)) -%}
+      {%- endfor -%}
+      {%- set _ = out.append('UI: ' ~ ('http://<minikube ip>:' ~ monitoring_nodeport if monitoring_nodeport | int > 0
+                     else 'kubectl -n ' ~ monitoring_namespace ~ ' port-forward svc/'
+                          ~ monitoring_release ~ '-server 9090:80')) -%}
+      {{ out }}

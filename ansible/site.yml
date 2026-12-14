@@ -12,7 +12,7 @@
 #
 # Without ELK (it needs about 3 GB): ansible-playbook ansible/site.yml --skip-tags elk
 #
-# A later commit adds the monitoring (29) role.
+# Without Prometheus: --skip-tags monitoring
 - name: AIOps Guardian local platform
   hosts: local
   gather_facts: true
@@ -26,6 +26,9 @@
       tags: [vault]
     - role: app
       tags: [app]
+    # Prometheus in the cluster: scrapes cAdvisor and annotated pods, 6 h retention.
+    - role: monitoring
+      tags: [monitoring]
     # ELK runs with Docker Compose on this machine, outside the cluster.
     - role: elk
       tags: [elk]
