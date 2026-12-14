@@ -42,7 +42,7 @@ endef
         lint test ci-clean \
         train \
         images push check-docker-user check-blocked \
-        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke \
+        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke filebeat \
         vault-forward vault-dockerhub-user \
         guardian-pause guardian-resume guardian-dry-run guardian-live \
         demo-reset
@@ -211,6 +211,12 @@ vault-forward: ## Port-forward Vault to localhost:8200 (macOS/Windows; Linux use
 	@echo "Vault on http://127.0.0.1:8200 (Ctrl-C to stop). Root token for the UI:"
 	@echo "  kubectl -n vault get secret vault-seed -o jsonpath='{.data.root-token}' | base64 -d; echo"
 	$(KUBECTL) -n vault port-forward svc/vault 8200:8200
+
+##@ Observability
+
+filebeat: ## Ship booking/guardian pod logs to Logstash on this machine (commit 28; needs ELK up)
+	$(KUBECTL) apply -f k8s/filebeat.yaml
+	$(KUBECTL) -n monitoring rollout status daemonset/filebeat --timeout=180s
 
 ##@ Guardian control
 
