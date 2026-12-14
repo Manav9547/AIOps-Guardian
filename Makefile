@@ -206,8 +206,24 @@ jenkins-kube-access: ## (sudo) let the jenkins user run kubectl/helm against thi
 	sudo -u jenkins -H kubectl get nodes; \
 	sudo -u jenkins -H helm list -n $(NAMESPACE)
 
-deploy-guardian: ## helm upgrade the separate guardian release (commit 39)
-	$(call todo,39)
+# Commit 39. Its own release in namespace guardian: never touches the booking
+# release or its aiops/deployed-at stamp. guardian-control (pause, dry-run)
+# keeps its live values (helm/guardian). Done when the new pod has logged its
+# first decision, i.e. one full sense-diagnose cycle worked.
+deploy-guardian: check-docker-user ## helm upgrade the guardian release to $(TAG); fails unless its loop logs a decision
+	@set -euo pipefail; \
+	echo "deploy-guardian: $(GUARD_IMAGE):$(TAG)"; \
+	$(HELM) upgrade --install guardian helm/guardian -n guardian --create-namespace \
+		--set image.repository=$(GUARD_IMAGE) \
+		--set-string image.tag=$(TAG) \
+		--wait --timeout $(DEPLOY_TIMEOUT); \
+	for i in $$(seq 1 20); do \
+		if line=$$($(KUBECTL) -n guardian logs deploy/guardian -c guardian 2>/dev/null | grep -m1 -E '"event": "decision"'); then \
+			echo "deploy-guardian: first decision: $$line" | cut -c1-300; exit 0; \
+		fi; sleep 3; \
+	done; \
+	echo "deploy-guardian: no decision logged within 60 s; last lines:" >&2; \
+	$(KUBECTL) -n guardian logs deploy/guardian -c guardian --tail=15 >&2 || true; exit 1
 
 # Commit 32. Every endpoint, zero failed requests allowed; fails the build otherwise.
 # Checkpoint 3 (during a rollout): make smoke SMOKE_DURATION=3m

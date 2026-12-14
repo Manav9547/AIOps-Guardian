@@ -2,11 +2,43 @@
 
 The guardian is its own Helm release, `guardian` in namespace `guardian`
 (`helm/guardian`), so `helm rollback booking` never rolls the guardian back.
-The pipeline installs it from commit 39 on (`make deploy-guardian`); by hand:
+
+## Build and deploy (commit 39)
+
+`guardian/Dockerfile` builds `<user>/aiops-guardian:<sha>`: Python 3.11, the
+kubernetes client, helm v3.16.4 and kubectl v1.31.0 (checksums pinned), non-root.
+`make images` / `make push` handle it next to booking-api.
 
 ```bash
-helm upgrade --install guardian helm/guardian -n guardian \
-  --set image.repository=<dockerhub-user>/aiops-guardian --set-string image.tag=<sha>
+make deploy-guardian TAG=<sha>      # what Jenkins runs; DOCKER_USER from Vault/env
+```
+
+It runs `helm upgrade --install guardian` and then waits (60 s at most) until
+the new pod logs its first `decision`: one full sense-and-diagnose cycle
+worked. It never touches the booking release.
+
+**Which release Jenkins deploys.** `ci/changed.sh` compares the commit with
+the last successful build's:
+
+| Changed files | Deploy booking | Deploy guardian |
+|---|---|---|
+| only `guardian/**`, `helm/guardian/**` (and docs) | no: booking's `aiops/deployed-at` stays put | yes |
+| `app/**`, `helm/booking/**`, anything else | yes | only if guardian files changed too |
+| only docs (`docs/**`, `*.md`) | no | no |
+| first build, unknown base, same commit rebuilt | yes | yes |
+
+The smoke test runs either way.
+
+Measured: `make deploy-guardian` 13 s to the first decision; booking's
+revision and stamp unchanged. A redeploy kept `paused=true` set beforehand.
+With the `slow_db` fault on under steady load, the deployed guardian logged
+`slow_dependency` ("p95 731 ms with CPU 0.01 cores") about 40 s later, then
+the dry-run action (cache on, 2 pods), repeated only after the 90 s cooldown.
+
+Watch the decision log:
+
+```bash
+kubectl -n guardian logs deploy/guardian -f | grep -E '"event": "(decision|action|skipped|error)"'
 ```
 
 | Object | Namespace | What |

@@ -3,11 +3,13 @@
 // by every push to main through a smee.io webhook (commit 16), and deployed to
 // Minikube with helm, keeping the live HPA floor (commit 21). Docker Hub
 // credentials come from Vault through a read-only AppRole (commit 25). A k6
-// smoke test checks the deployed app (commit 32).
+// smoke test checks the deployed app (commit 32). The guardian is built too and
+// deployed as its own release; a commit that only changes the guardian deploys
+// only the guardian (commit 39, ci/changed.sh).
 //
 // Every stage calls a make target, so any stage can be run by hand when
 // debugging. Later commits add the remaining stages of the guide's pipeline:
-//   Train model (48) · Blocked tag? (41) · Deploy guardian (39)
+//   Train model (48) · Blocked tag? (41)
 //
 // Needs (docs/setup-jenkins.md):
 //   section 10: Jenkins credential id `vault-approle` (Vault AppRole role_id + secret_id;
@@ -45,14 +47,22 @@ pipeline {
     stages {
         stage('Checkout') {
             steps {
-                checkout scm
-                sh 'git log -1 --format="Building %h by %an: %s"'
                 script {
+                    def scmVars = checkout scm
+                    sh 'git log -1 --format="Building %h by %an: %s"'
                     // Image tag for this build: first 12 chars of the commit SHA,
                     // the same default `make` computes when run by hand.
                     env.TAG = sh(script: 'git rev-parse --short=12 HEAD', returnStdout: true).trim()
+                    // Commit 39: which releases to deploy, from the files changed since
+                    // the last successful build. A guardian-only change deploys the
+                    // guardian only, so booking's aiops/deployed-at stamp stays put.
+                    def base = scmVars.GIT_PREVIOUS_SUCCESSFUL_COMMIT ?: ''
+                    def changed = sh(script: "ci/changed.sh '${base}'", returnStdout: true).trim()
+                    def flags = changed.readLines().collectEntries { it.tokenize('=') }
+                    env.DEPLOY_BOOKING = flags.booking
+                    env.DEPLOY_GUARDIAN = flags.guardian
                 }
-                echo "Image tag: ${env.TAG}"
+                echo "Image tag: ${env.TAG}; deploy booking: ${env.DEPLOY_BOOKING}, guardian: ${env.DEPLOY_GUARDIAN}"
             }
         }
 
@@ -99,12 +109,23 @@ pipeline {
         }
 
         stage('Deploy booking') {
+            when { environment name: 'DEPLOY_BOOKING', value: 'true' }
             steps {
                 // helm upgrade to the image just pushed, handing back the HPA's live
                 // floor so a deploy never undoes the guardian, then GET /health:
                 // anything but 200 fails the build. Needs cluster access for the
                 // jenkins user (docs/setup-jenkins.md, section 11).
                 sh 'make deploy-booking TAG=$TAG DEPLOY_BY=jenkins'
+            }
+        }
+
+        stage('Deploy guardian') {
+            when { environment name: 'DEPLOY_GUARDIAN', value: 'true' }
+            steps {
+                // Its own release in namespace guardian (helm/guardian); the booking
+                // release is not touched. Pause and dry-run (guardian-control) keep
+                // their live values. Fails unless the new pod logs a decision.
+                sh 'make deploy-guardian TAG=$TAG'
             }
         }
 

@@ -1,7 +1,11 @@
-# Build context is the repo root; only app/ is copied into the image.
+# Build context is the repo root; each image copies only its own folder:
+# app/ (app/Dockerfile) and guardian/ (guardian/Dockerfile, commit 39).
 *
 !app/
+!guardian/
 app/tests/
 app/Dockerfile
+guardian/tests/
+guardian/Dockerfile
 **/__pycache__
 **/*.py[cod]
