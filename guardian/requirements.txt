@@ -1,0 +1,4 @@
+# Guardian runtime dependencies (commit 33). Prometheus is read with the
+# standard library; the Kubernetes API through the official client, which
+# matches the cluster's Kubernetes 1.31.
+kubernetes==31.0.*
