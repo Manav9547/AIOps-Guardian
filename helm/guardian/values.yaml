@@ -1,0 +1,57 @@
+# Guardian chart (commit 37). Install (namespace guardian, its own release):
+#   helm upgrade --install guardian helm/guardian -n guardian \
+#     --set image.repository=<dockerhub-user>/aiops-guardian --set-string image.tag=<sha>
+# The pipeline does this from commit 39 on (make deploy-guardian).
+
+image:
+  repository: changeme/aiops-guardian
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# Control loop entry point (commit 38).
+command: ["python", "-m", "guardian.main"]
+
+# guardian-control ConfigMap (pause, dry-run). These are only the values on a
+# FIRST install: later the live values are kept, so a helm upgrade never
+# un-pauses the guardian or takes it out of dry-run behind your back.
+# Change them with `make guardian-pause|resume|dry-run|live` (commit 44).
+control:
+  paused: false
+  dryRun: true          # the guide: dry-run unless you are deliberately testing actions
+
+# What the guardian watches and acts on.
+target:
+  namespace: booking
+  release: booking
+  deployment: booking-api
+  prometheusUrl: http://prometheus-server.monitoring.svc
+
+# GUARDIAN_* settings (guardian/collector.py, rules.py, actions.py).
+# Baseline B for the rules (Checkpoint 4): `make load-steady` (8 req/s, 5 min)
+# measured in Prometheus on Minikube: 8.2 req/s, p95 0.005 s, CPU 0.012 cores
+# per pod (docs/load-testing.md). Re-measure on another machine and override.
+env:
+  GUARDIAN_BASE_RPS: "8.2"
+  GUARDIAN_BASE_P95_S: "0.005"
+
+# Admin token for the booking pods' /admin API (cache mode, search slots),
+# written by Vault Agent to /vault/secrets/admin. Vault's Kubernetes auth role
+# `guardian` (ansible vault role) lets only this service account read only
+# secret/booking/admin.
+vault:
+  enabled: true
+  role: guardian
+  adminPath: secret/data/booking/admin
+  agentResources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { memory: 64Mi }
+
+serviceAccount:
+  name: guardian
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    memory: 256Mi       # helm rollback runs as a child process

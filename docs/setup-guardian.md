@@ -1,0 +1,99 @@
+# Guardian chart, permissions and actions (commits 36, 37)
+
+The guardian is its own Helm release, `guardian` in namespace `guardian`
+(`helm/guardian`), so `helm rollback booking` never rolls the guardian back.
+The pipeline installs it from commit 39 on (`make deploy-guardian`); by hand:
+
+```bash
+helm upgrade --install guardian helm/guardian -n guardian \
+  --set image.repository=<dockerhub-user>/aiops-guardian --set-string image.tag=<sha>
+```
+
+| Object | Namespace | What |
+|---|---|---|
+| Deployment `guardian` | guardian | 1 replica, `Recreate` (two control loops never run at once); non-root, read-only root filesystem |
+| ServiceAccount `guardian` | guardian | bound to the Roles below and to Vault's role `guardian` |
+| ConfigMap `guardian-control` | guardian | `paused`, `dry_run`; first install: not paused, **dry-run on** |
+| Role + RoleBinding `guardian` | **booking** | what the actions need (table below) |
+| Role + RoleBinding `guardian-control-reader` | guardian | `get` on `guardian-control` only |
+
+`guardian-control` keeps its live values on every `helm upgrade`, so a deploy
+never un-pauses the guardian or takes it out of dry-run. Change them with
+`make guardian-pause|resume|dry-run|live` (commit 44).
+
+## Permissions
+
+Namespace `booking` only. The guide's list, plus two kinds it misses; each
+was found by a real `helm rollback booking` run from the guardian pod:
+
+| Resource | Verbs | Why |
+|---|---|---|
+| pods | get, list | restart counts, pod status, pod IPs for `/admin` |
+| deployments | get, list, patch | rolling restart, rollback |
+| horizontalpodautoscalers | get, patch | HPA floor |
+| secrets | get, list, create, update | Helm release storage |
+| services, configmaps, statefulsets, persistentvolumeclaims | get, list, patch, create | re-applied by rollback; blocked-versions (commit 40) |
+| **serviceaccounts** | get, list, patch, create | added: helm/booking has one (`booking-api`); rollback failed with `cannot get resource "serviceaccounts"` |
+| **replicasets** | get, list | added: `helm rollback --wait` finds the new pods through them; failed with `cannot list resource "replicasets"` |
+
+Not granted: `delete` on anything. Helm prunes old release records (Secrets)
+on a rollback, so the guardian runs `helm rollback --history-max 0`, and the
+pipeline's next `helm upgrade` prunes to 10 as usual.
+
+Checked with `kubectl auth can-i --as=system:serviceaccount:guardian:guardian`:
+allowed: the table above. Denied: deleting secrets, pods or deployments,
+creating pods or `pods/exec`, secrets in `vault` or `guardian`, any other
+ConfigMap in `guardian`, writing `guardian-control`, other namespaces, nodes,
+cluster roles.
+
+Known limit: Helm keeps its release records in Secrets of namespace booking,
+so `get secrets` there also covers `booking-secrets`. Kubernetes cannot limit
+`list`/`create` to some Secret names.
+
+## Admin token from Vault
+
+Search slots and cache mode are per pod, set through each booking-api pod's
+`/admin` API, which needs the admin token. Vault Agent writes it to
+`/vault/secrets/admin` in the guardian pod. The ansible vault role creates:
+
+- policy `guardian`: read `secret/data/booking/admin` only
+- Kubernetes auth role `guardian`: service account `guardian` in namespace `guardian`
+
+Checked from the pod: `booking/admin` readable; `booking/db` and
+`jenkins/dockerhub` 403; logging in as role `booking` 403.
+
+## Actions (guardian/actions.py)
+
+| Diagnosis (rules.py) | Action |
+|---|---|
+| `bad_release` | `helm rollback booking` to the newest earlier revision that ran with a **different** image; then re-apply the floor that was live |
+| `memory_leak`, `cpu_hog` | roll back if the last deploy was < 600 s ago, else rolling restart (`kubectl.kubernetes.io/restartedAt`; the deploy stamp stays) |
+| `slow_dependency` | cache mode on in every pod |
+| `overload` | raise the HPA floor to max(floor, running pods) + 2, capped at max; if the HPA is at max, also halve search slots (never below 2) |
+| `normal` | nothing |
+
+Dry-run only reads: it lists pods, reads the HPA and the Helm history and runs
+`helm rollback --dry-run`. A real rollback attempt sets `rolled_back` (the
+loop's 10 min lockout) even if helm then fails, since helm can fail after
+applying, e.g. while waiting for pods.
+
+Run one action by hand, from the guardian pod (dry-run unless `--apply`):
+
+```bash
+kubectl -n guardian exec deploy/guardian -- python -m guardian.actions state
+kubectl -n guardian exec deploy/guardian -- python -m guardian.actions overload
+kubectl -n guardian exec deploy/guardian -- python -m guardian.actions cache-off --apply
+kubectl -n guardian exec deploy/guardian -- python -m guardian.actions slots 5 --apply
+```
+
+Measured on Minikube: a rollback from the guardian pod took 33 s (pods
+replaced, floor 3 re-applied, `/health` ok); cache mode, slots and floor take
+effect on every pod within a second.
+
+## Baseline for the rules
+
+`helm/guardian/values.yaml` sets the Checkpoint 4 baseline (`make load-steady`,
+5 min, read from Prometheus): `GUARDIAN_BASE_RPS=8.2`, `GUARDIAN_BASE_P95_S=0.005`.
+CPU per pod was 0.012 cores at that rate. During a `make load-rush` peak
+(~106 req/s, 2 pods) it was ~0.25 cores, so the overload rule's 0.12 cores
+separates the two.

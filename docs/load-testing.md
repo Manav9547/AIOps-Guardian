@@ -42,7 +42,7 @@ the app is not reachable, instead of printing thousands of connection errors.
 | Script | Thresholds (exit code 99 when crossed) |
 |---|---|
 | smoke | no failed request, every check passes, search p95 < 500 ms |
-| steady | < 1 % failed, p95 < 500 ms, no dropped iterations (k6 kept up with the rate) |
+| steady | < 1 % failed, p95 < 500 ms, under 0.1 dropped iterations per second (k6 kept up with the rate) |
 | rush | none: failing at the peak is the point. Read the summary |
 
 ## The rush day

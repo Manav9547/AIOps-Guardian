@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardian
+  labels:
+    {{- include "guardian.labels" . | nindent 4 }}
+    {{- include "guardian.selector" . | nindent 4 }}
+spec:
+  # Exactly one guardian. Recreate, so a deploy never runs two control loops
+  # that could both act (two rollbacks, two floor raises) for a moment.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "guardian.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "guardian.selector" . | nindent 8 }}
+      {{- with .Values.vault }}
+      {{- if .enabled }}
+      annotations:
+        # Vault Agent init container writes /vault/secrets/admin = {"token": "..."}.
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/agent-pre-populate-only: "true"
+        vault.hashicorp.com/role: {{ .role | quote }}
+        vault.hashicorp.com/agent-inject-secret-admin: {{ .adminPath | quote }}
+        vault.hashicorp.com/agent-inject-template-admin: {{ printf "{{- with secret %q -}}{{ .Data.data | toJSON }}{{- end }}" .adminPath | quote }}
+        vault.hashicorp.com/agent-requests-cpu: {{ .agentResources.requests.cpu | quote }}
+        vault.hashicorp.com/agent-requests-mem: {{ .agentResources.requests.memory | quote }}
+        vault.hashicorp.com/agent-limits-mem: {{ .agentResources.limits.memory | quote }}
+      {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: guardian
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: {{- toYaml .Values.command | nindent 12 }}
+          env:
+            - name: GUARDIAN_NAMESPACE
+              value: {{ .Values.target.namespace | quote }}
+            - name: GUARDIAN_RELEASE
+              value: {{ .Values.target.release | quote }}
+            - name: GUARDIAN_DEPLOYMENT
+              value: {{ .Values.target.deployment | quote }}
+            - name: GUARDIAN_HPA
+              value: {{ .Values.target.deployment | quote }}
+            - name: GUARDIAN_PROM_URL
+              value: {{ .Values.target.prometheusUrl | quote }}
+            - name: GUARDIAN_CONTROL_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: GUARDIAN_CONTROL_CONFIGMAP
+              value: guardian-control
+            # helm (rollback) needs a writable home for its cache and config.
+            - name: HOME
+              value: /tmp
+            {{- range $k, $v := .Values.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

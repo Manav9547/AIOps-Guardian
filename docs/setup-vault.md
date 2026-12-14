@@ -24,7 +24,9 @@ not stored in your shell history if you type it as `read -rs DOCKERHUB_TOKEN; ex
 | `secret/jenkins/dockerhub` | `username`, `token` | Jenkins push stage (commit 25) |
 | Policy `booking` | read `secret/data/booking/*` | |
 | Policy `jenkins` | read `secret/data/jenkins/*` | |
+| Policy `guardian` | read `secret/data/booking/admin` | |
 | Kubernetes auth, role `booking` | service account `booking-api` in namespace `booking` → policy `booking` | Vault Agent in the API pods (commit 24) |
+| Kubernetes auth, role `guardian` | service account `guardian` in namespace `guardian` → policy `guardian` (read `secret/booking/admin` only) | Vault Agent in the guardian pod (commit 37, [setup-guardian.md](setup-guardian.md)) |
 | AppRole `jenkins` | → policy `jenkins`, tokens live 20 min | Jenkins (commit 25) |
 
 Every policy is read-only. The role checks on each run that the Jenkins

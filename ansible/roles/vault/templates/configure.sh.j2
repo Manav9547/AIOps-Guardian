@@ -40,6 +40,10 @@ policy booking 'path "secret/data/booking/*" {
 policy jenkins 'path "secret/data/jenkins/*" {
   capabilities = ["read"]
 }'
+# The guardian (commit 37) only needs the admin token for the pods' /admin API.
+policy guardian 'path "secret/data/booking/admin" {
+  capabilities = ["read"]
+}'
 
 # --- Kubernetes auth for the booking pods (Vault Agent, commit 24) ----------
 vault auth list -format=json | grep -q '"kubernetes/"' || {
@@ -51,6 +55,12 @@ vault write auth/kubernetes/role/booking \
   bound_service_account_names='{{ vault_booking_service_accounts | join(",") }}' \
   bound_service_account_namespaces=booking \
   token_policies=booking token_ttl={{ vault_booking_token_ttl }} >/dev/null
+# The guardian pod (helm/guardian, commit 37): service account guardian/guardian.
+vault read auth/kubernetes/role/guardian >/dev/null 2>&1 || echo "CHANGED kubernetes role guardian"
+vault write auth/kubernetes/role/guardian \
+  bound_service_account_names='{{ vault_guardian_service_account }}' \
+  bound_service_account_namespaces='{{ vault_guardian_namespace }}' \
+  token_policies=guardian token_ttl={{ vault_booking_token_ttl }} >/dev/null
 
 # --- AppRole for Jenkins (commit 25) ----------------------------------------
 # Fixed role_id and secret_id (kept in the vault-seed Secret), so the Jenkins

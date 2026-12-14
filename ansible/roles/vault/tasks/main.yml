@@ -4,6 +4,7 @@
 #   secret/booking/admin     token                (same)
 #   secret/jenkins/dockerhub username, token      (Jenkins, commit 25)
 #   auth/kubernetes role "booking"  -> policy booking: read secret/data/booking/*
+#   auth/kubernetes role "guardian" -> policy guardian: read secret/data/booking/admin (commit 37)
 #   auth/approle    role "jenkins"  -> policy jenkins: read secret/data/jenkins/*
 #
 # Dev mode forgets everything on restart, so the values Vault is seeded from
