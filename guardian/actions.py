@@ -21,11 +21,19 @@ later begins with the chart's defaults.
 A rollback restores the old revision's HPA floor (and its aiops/deployed-at
 stamp), so `rollback()` re-applies the floor that was live before it.
 
+After a real rollback the image tag it rolled back from is added to the
+booking/blocked-versions ConfigMap (commit 40), one key per tag, so the
+pipeline can refuse to deploy it again (commit 41). The guardian creates that
+ConfigMap itself: it is not part of the booking release, so a `helm rollback`
+can never roll the list back.
+
 Try it against the cluster (dry-run unless --apply):
 
     python -m guardian.actions state
     python -m guardian.actions overload            # what would be done
     python -m guardian.actions cache-on --apply
+    python -m guardian.actions blocked             # tags the pipeline must not deploy
+    python -m guardian.actions unblock <tag> --apply
 """
 
 from __future__ import annotations
@@ -49,6 +57,8 @@ log = logging.getLogger(__name__)
 LABELS = ("bad_release", "memory_leak", "cpu_hog", "slow_dependency", "overload", "normal")
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"  # what `kubectl rollout restart` sets
 GOOD_STATUSES = ("deployed", "superseded")  # Helm revisions that ran successfully
+# Tags that name no single build: blocking one would stop every later deploy.
+NEVER_BLOCK = frozenset({"latest", "dev", ""})
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,7 @@ class Config:
     rollback_window_s: float = 600.0  # leak / CPU hog this soon after a deploy: roll back
     helm: str = "helm"
     helm_timeout: str = "3m"
+    blocked_configmap: str = "blocked-versions"  # in `namespace` (commit 40)
 
     @classmethod
     def from_env(cls) -> Config:
@@ -85,6 +96,7 @@ class Config:
             rollback_window_s=float(env("GUARDIAN_ROLLBACK_WINDOW", str(d.rollback_window_s))),
             helm=env("GUARDIAN_HELM", d.helm),
             helm_timeout=env("GUARDIAN_HELM_TIMEOUT", d.helm_timeout),
+            blocked_configmap=env("GUARDIAN_BLOCKED_CONFIGMAP", d.blocked_configmap),
         )
 
 
@@ -99,6 +111,7 @@ class Result:
     detail: str
     rolled_back: bool = False  # a real rollback was attempted: start the 10 min lockout (even if helm failed)
     bad_tag: str | None = None  # image tag rolled back from (blocked-versions, commit 40)
+    blocked: bool = False  # bad_tag was added to the blocked-versions ConfigMap
     good_tag: str | None = None
     revision_from: int | None = None
     revision_to: int | None = None
@@ -384,7 +397,7 @@ class Actions:
             if rc != 0:
                 res.detail = f"helm rollback --dry-run {target} failed: {err.strip() or rc}"
             else:
-                res.ok, res.detail = True, f"would roll back {what}, then re-apply floor {floor}"
+                res.ok, res.detail = True, f"would roll back {what}, then re-apply floor {floor} and block {cur_tag}"
             return res
 
         # A real attempt counts as a rollback even when helm reports an error:
@@ -397,11 +410,77 @@ class Actions:
         except Exception as e:
             f = f"could not re-apply floor {floor}: {_short(e)}"
         res.steps.append(f)
+        # Block the tag even when helm failed: the diagnosis says it is bad.
+        try:
+            b = self.block_tag(cur_tag, label=label, revision=cur, good_tag=tag)
+            res.blocked = True
+        except Exception as e:
+            b = f"could not block {cur_tag}: {_short(e)}"
+        res.steps.append(b)
         if rc != 0:
-            res.detail = f"helm rollback {what} failed: {err.strip() or rc}; {f}"
+            res.detail = f"helm rollback {what} failed: {err.strip() or rc}; {f}; {b}"
             return res
-        res.ok, res.detail = True, f"rolled back {what}; {f}"
+        res.ok, res.detail = True, f"rolled back {what}; {f}; {b}"
         return res
+
+    # --- blocked versions (commit 40) ------------------------------------------
+
+    def block_tag(self, tag: str | None, *, label: str, revision: int | None = None,
+                  good_tag: str | None = None) -> str:
+        """Add `tag` to the blocked-versions ConfigMap (created on first use).
+        One key per tag, so adding is a single patch and checking is one lookup."""
+        if tag is None or tag in NEVER_BLOCK:
+            raise ActionError(f"not blocking image tag {tag!r}: it names no single build")
+        when = datetime.fromtimestamp(self.clock(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry = json.dumps({"blocked_at": when, "by": "guardian", "diagnosis": label,
+                            "revision": revision, "rolled_back_to": good_tag}, sort_keys=True)
+        core, name, ns = self._k()[0], self.cfg.blocked_configmap, self.cfg.namespace
+        try:
+            core.patch_namespaced_config_map(name, ns, {"data": {tag: entry}})
+        except Exception as e:
+            if getattr(e, "status", None) != 404:
+                raise
+            core.create_namespaced_config_map(ns, {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": name,
+                    "labels": {"app.kubernetes.io/part-of": "aiops-guardian",
+                               "app.kubernetes.io/managed-by": "guardian"},
+                    "annotations": {"aiops/description": "Image tags the guardian rolled back. The pipeline "
+                                    "refuses to deploy them (commit 41). Unblock: python -m guardian.actions "
+                                    "unblock <tag> --apply"},
+                },
+                "data": {tag: entry},
+            })
+        return f"blocked {tag} in {ns}/{name}"
+
+    def blocked_tags(self) -> dict[str, dict]:
+        """{tag: entry} from the blocked-versions ConfigMap ({} if it does not exist)."""
+        try:
+            cm = self._k()[0].read_namespaced_config_map(self.cfg.blocked_configmap, self.cfg.namespace)
+        except Exception as e:
+            if getattr(e, "status", None) == 404:
+                return {}
+            raise
+        out = {}
+        for tag, raw in (cm.data or {}).items():
+            try:
+                out[tag] = json.loads(raw)
+            except ValueError:
+                out[tag] = {"raw": raw}  # added by hand
+        return out
+
+    def unblock(self, tag: str, *, dry_run: bool) -> Result:
+        """Remove a tag (e.g. after a wrong diagnosis), so it can be deployed again."""
+        if tag not in self.blocked_tags():
+            return Result("manual", "unblock", dry_run, False, f"{tag} is not blocked")
+        if not dry_run:
+            # Strategic merge patch: a null value deletes the key.
+            self._k()[0].patch_namespaced_config_map(
+                self.cfg.blocked_configmap, self.cfg.namespace, {"data": {tag: None}})
+        verb = "would unblock" if dry_run else "unblocked"
+        return Result("manual", "unblock", dry_run, True, f"{verb} {tag}")
 
     # --- diagnosis -> action -------------------------------------------------
 
@@ -462,8 +541,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cache-off": lambda a, d: a.cache_mode(False, dry_run=d),
     }
     parser = argparse.ArgumentParser(description="Run one guardian action (dry-run unless --apply).")
-    parser.add_argument("command", choices=[*commands, "floor", "slots", *LABELS])
-    parser.add_argument("value", nargs="?", type=int, help="for floor / slots")
+    parser.add_argument("command", choices=[*commands, "floor", "slots", "blocked", "unblock", *LABELS])
+    parser.add_argument("value", nargs="?", help="a number for floor / slots, an image tag for unblock")
     parser.add_argument("--apply", action="store_true", help="really do it (default: dry-run)")
     parser.add_argument("--since-deploy", type=float, help="seconds since the last deploy, for leak / CPU hog")
     args = parser.parse_args(argv)
@@ -474,11 +553,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         h = a.hpa()
         print(json.dumps({"hpa": asdict(h), "search": a.search_state()}, indent=2))
         return 0
-    if args.command in ("floor", "slots"):
-        if args.value is None:
+    if args.command == "blocked":
+        print(json.dumps(a.blocked_tags(), indent=2, sort_keys=True))
+        return 0
+    if args.command == "unblock":
+        if not args.value:
+            parser.error("unblock needs an image tag")
+        res = a.unblock(args.value, dry_run=dry)
+    elif args.command in ("floor", "slots"):
+        if args.value is None or not args.value.isdigit():
             parser.error(f"{args.command} needs a number")
         fn = a.set_floor if args.command == "floor" else a.set_search_slots
-        res = fn(args.value, dry_run=dry)
+        res = fn(int(args.value), dry_run=dry)
     elif args.command in LABELS:
         res = a.apply(args.command, dry_run=dry, since_deploy_s=args.since_deploy)
     else:
