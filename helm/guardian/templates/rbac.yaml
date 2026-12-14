@@ -59,7 +59,9 @@ subjects:
     name: {{ .Values.serviceAccount.name }}
     namespace: {{ .Release.Namespace }}
 ---
-# guardian-control (pause, dry-run): read only that one ConfigMap.
+# Read only two ConfigMaps: guardian-control (pause, dry-run) and
+# guardian-loadprofile (day clock and earlier rush runs, written by
+# `make load-rush`, read by the seasonal pre-scaler, commit 42).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -69,7 +71,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [guardian-control]
+    resourceNames: [guardian-control, guardian-loadprofile]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

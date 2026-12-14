@@ -59,8 +59,9 @@ every hour is a clean bucket in Prometheus.
 | 18–19 evening bump | 50–60 % | 60–72 req/s |
 | 20–23 | 10–35 % | 12–42 req/s |
 
-At the start, the run prints one JSON line the pre-scaler (commit 42) can use
-to map Prometheus time back to the simulated hour:
+Before k6 starts, `make load-rush` records the run for the pre-scaler
+(guardian/guardian-loadprofile, docs/setup-guardian.md). The run also prints one
+JSON line that maps Prometheus time back to the simulated hour:
 
 ```json
 {"event":"rush-start","epoch":1797260000,"seconds_per_hour":25,"peak_rps":120,"rps_by_hour":[7,5,4,...]}

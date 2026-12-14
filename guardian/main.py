@@ -33,7 +33,8 @@ Decision log: one JSON line per event on stdout; Filebeat ships it to Kibana.
 
 events: start, control (pause/dry-run changed), decision (label changed),
 heartbeat (every 60 s), action, skipped (an action was held back: paused or
-lockout; logged when the reason changes), error (a cycle failed), stop.
+lockout; logged when the reason changes), prescale (the seasonal load manager
+learned a day or changed the floor, commit 42), error (a cycle failed), stop.
 """
 
 from __future__ import annotations
@@ -122,6 +123,7 @@ class Guardian:
         control: Any,
         builder: FeatureBuilder | None = None,
         diagnoser: Any = None,
+        loadmgr: Any = None,
         cfg: LoopConfig | None = None,
         decisions: DecisionLog | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -135,6 +137,7 @@ class Guardian:
         self.log = decisions or DecisionLog()
         self.monotonic = monotonic
         self.stopping = threading.Event()
+        self.loadmgr = loadmgr  # seasonal pre-scaling (commit 42); None = off
 
         self.cooldown_until = 0.0
         self.lockout_until = 0.0
@@ -152,6 +155,14 @@ class Guardian:
         f = self.builder.build(self.collector.sample())
         d = self.diagnoser.diagnose(f)
         self._log_decision(d, f, now)
+        if self.loadmgr is not None and not ctl.paused:
+            # Floor changes for the expected load: every cycle, outside the fault cooldown.
+            p = self.loadmgr.tick(dry_run=ctl.dry_run)
+            if p is not None:
+                self.log.emit("prescale", f"prescale -> {p.action} ({'ok' if p.ok else 'failed'}"
+                              f"{', dry-run' if p.dry_run else ''}): {p.detail}",
+                              level="INFO" if p.ok else "ERROR", action=p.action, dry_run=p.dry_run,
+                              result="ok" if p.ok else "failed", detail=p.detail, floor=p.floor)
 
         if d.label == "normal":
             self.last_skip = None
@@ -258,9 +269,14 @@ def main() -> None:
     handler.setFormatter(JsonLogFormatter())
     logging.basicConfig(level=logging.WARNING, handlers=[handler])
 
-    from guardian.actions import Actions  # B's module; imported here so tests can use fakes
+    from guardian.actions import Actions  # B's modules; imported here so tests can use fakes
+    from guardian.loadmgr import LoadManager
 
-    g = Guardian(collector=Collector(), actions=Actions(), control=ControlReader(), cfg=LoopConfig.from_env())
+    actions = Actions()
+    # GUARDIAN_PRESCALE=off turns the seasonal pre-scaler (commit 42) off.
+    loadmgr = None if os.environ.get("GUARDIAN_PRESCALE", "on") == "off" else LoadManager(actions)
+    g = Guardian(collector=Collector(), actions=actions, control=ControlReader(), cfg=LoopConfig.from_env(),
+                 loadmgr=loadmgr)
     signal.signal(signal.SIGTERM, g.stop)
     signal.signal(signal.SIGINT, g.stop)
     g.run()
