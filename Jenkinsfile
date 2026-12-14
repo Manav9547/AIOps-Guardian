@@ -2,11 +2,12 @@
 // the app image tagged with the commit SHA (commit 15), started automatically
 // by every push to main through a smee.io webhook (commit 16), and deployed to
 // Minikube with helm, keeping the live HPA floor (commit 21). Docker Hub
-// credentials come from Vault through a read-only AppRole (commit 25).
+// credentials come from Vault through a read-only AppRole (commit 25). A k6
+// smoke test checks the deployed app (commit 32).
 //
 // Every stage calls a make target, so any stage can be run by hand when
 // debugging. Later commits add the remaining stages of the guide's pipeline:
-//   Train model (48) · Blocked tag? (41) · Deploy guardian (39) · Smoke test (32)
+//   Train model (48) · Blocked tag? (41) · Deploy guardian (39)
 //
 // Needs (docs/setup-jenkins.md):
 //   section 10: Jenkins credential id `vault-approle` (Vault AppRole role_id + secret_id;
@@ -104,6 +105,15 @@ pipeline {
                 // anything but 200 fails the build. Needs cluster access for the
                 // jenkins user (docs/setup-jenkins.md, section 11).
                 sh 'make deploy-booking TAG=$TAG DEPLOY_BY=jenkins'
+            }
+        }
+
+        stage('Smoke test') {
+            steps {
+                // k6 (load/smoke.js) for 30 s against the booking-api NodePort: every
+                // endpoint must answer and a single failed request fails the build.
+                // Uses k6 from PATH, else the grafana/k6 image.
+                sh 'make smoke'
             }
         }
     }
