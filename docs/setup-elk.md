@@ -178,6 +178,65 @@ the playbook, id `app-logs`, pattern `app-logs-*`, time field `@timestamp`).
 Started by hand instead: **Create data view** with those values.
 Commit 31 imports a ready-made dashboard.
 
+### Dashboard "Booking API activity" (commit 31)
+
+<http://localhost:5601/app/dashboards#/view/aiops-booking-activity>
+
+| Panel | Shows | Built from |
+|---|---|---|
+| Requests per endpoint | request count per time bucket, stacked by route | `event : "request"`, split on `endpoint.keyword` |
+| Error rate | share of requests answered with 5xx, as a percentage | Lens formula `count(kql='status >= 500') / count()` |
+| p95 latency per endpoint | 95th percentile of `latency_ms` per route | `percentile(latency_ms, 95)`, split on `endpoint.keyword` |
+| Live log stream | every line from the booking and guardian pods, newest first: level, pod, endpoint, status, latency, message | saved search on `app-logs-*` |
+
+It opens on the last 15 minutes and refreshes every 10 s. The charts use only
+the API's access-log lines (`event : "request"`). The log stream shows
+everything, including Postgres and `vault-agent-init` lines (tagged
+`not_json`).
+
+**Imported automatically.** The `elk` role imports `elk/kibana/dashboard.ndjson`
+right after creating the data view (`ansible/roles/elk/tasks/dashboards.yml`).
+It compares each object in the file with Kibana and imports only when one is
+missing or different, so running the role again changes nothing, and an
+object edited in Kibana is put back to the committed version.
+
+Import by hand (same result):
+
+```bash
+curl -X POST 'localhost:5601/api/saved_objects/_import?overwrite=true' \
+  -H 'kbn-xsrf: true' --form file=@elk/kibana/dashboard.ndjson
+```
+
+**Changing the dashboard.** Edit it in Kibana and save, then export it again
+and commit the file. Otherwise the next playbook run puts the old version back.
+
+```bash
+curl -s -X POST localhost:5601/api/saved_objects/_export -H 'kbn-xsrf: true' \
+  -H 'Content-Type: application/json' -d '{"objects":[
+    {"type":"dashboard","id":"aiops-booking-activity"},
+    {"type":"lens","id":"aiops-requests-per-endpoint"},
+    {"type":"lens","id":"aiops-error-rate"},
+    {"type":"lens","id":"aiops-latency"},
+    {"type":"search","id":"aiops-live-logs"}],
+    "includeReferencesDeep":false,"excludeExportDetails":true}' \
+| python3 -c 'import sys,json
+for l in sys.stdin:
+    o=json.loads(l); [o.pop(k,None) for k in ("updated_at","created_at","version")]
+    print(json.dumps(o,separators=(",",":"),sort_keys=True))' > elk/kibana/dashboard.ndjson
+```
+
+(The `python3` step drops the timestamps and version fields that change on
+every export, so the git diff shows only real changes.) A new panel needs its
+`lens` id added to that list. The data view is not in the file: the role
+creates it, with the fixed id `app-logs` that every object refers to.
+
+| Symptom | Fix |
+|---|---|
+| Panels say "Could not find the data view" | The data view `app-logs` is missing: run the playbook (`--tags elk`) |
+| Charts empty, log stream has lines | No `event : "request"` lines in the time range: send some traffic, or widen the time range |
+| Everything empty | No logs reached Elasticsearch: see "Filebeat in the cluster" above |
+| Role: `Import the dashboard into Kibana` fails | Kibana not ready yet, or the file was hand-edited and is no longer valid ndjson: export it again |
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

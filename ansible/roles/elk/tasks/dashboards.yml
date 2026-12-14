@@ -1,0 +1,61 @@
+# Commit 31: import the Kibana dashboard "Booking API activity" from
+# elk/kibana/dashboard.ndjson (requests per endpoint, error rate, p95 latency,
+# live log stream). Every object has a fixed id, so an import overwrites.
+#
+# Imports only when an object is missing in Kibana or differs from the file,
+# so running the role again changes nothing. To change the dashboard: edit it
+# in Kibana, export it again (docs/setup-elk.md), commit the file.
+
+- name: Read the dashboard objects from the repository
+  ansible.builtin.set_fact:
+    elk_dashboard_objects: "{{ lookup('ansible.builtin.file', elk_dashboard_file).splitlines()
+                               | select | map('from_json') | list }}"
+
+- name: Read the same objects from Kibana
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/saved_objects/_bulk_get"
+    method: POST
+    headers:
+      kbn-xsrf: "true"
+    body_format: json
+    body: "[{% for o in elk_dashboard_objects %}{\"type\": \"{{ o.type }}\", \"id\": \"{{ o.id }}\"}{{ '' if loop.last else ', ' }}{% endfor %}]"
+    return_content: true
+  register: elk_dashboard_current
+
+# _bulk_get answers in request order; a missing object comes back with "error".
+- name: Find the objects that are missing or out of date
+  ansible.builtin.set_fact:
+    elk_dashboard_stale: >-
+      {%- set acc = namespace(stale=[]) -%}
+      {%- for want, have in elk_dashboard_objects | zip(elk_dashboard_current.json.saved_objects) -%}
+      {%- if have.error is defined
+            or have.attributes != want.attributes
+            or (have.references | sort(attribute='name')) != (want.references | sort(attribute='name')) -%}
+      {%- set acc.stale = acc.stale + [want.type ~ '/' ~ want.id] -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ acc.stale }}
+
+- name: Import the dashboard into Kibana
+  ansible.builtin.uri:
+    url: "{{ elk_kibana_url }}/api/saved_objects/_import?overwrite=true"
+    method: POST
+    headers:
+      kbn-xsrf: "true"
+    body_format: form-multipart
+    body:
+      file:
+        filename: "{{ elk_dashboard_file }}"
+        mime_type: application/ndjson
+    return_content: true
+  register: elk_dashboard_import
+  when: elk_dashboard_stale | length > 0
+  failed_when: elk_dashboard_import.status != 200 or not elk_dashboard_import.json.success
+  changed_when: true
+
+- name: Dashboard import result
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Imported ' ~ (elk_dashboard_import.json.successCount | default(0)) ~ ' objects ('
+         ~ (elk_dashboard_stale | join(', ')) ~ ')'
+         if elk_dashboard_stale | length > 0 else 'Dashboard already up to date' }}
