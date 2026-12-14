@@ -82,6 +82,9 @@
   when: elk_data_view.status == 404
   changed_when: true
 
+- name: Import the Kibana dashboard (commit 31)
+  ansible.builtin.include_tasks: dashboards.yml
+
 - name: Read the Elasticsearch heap and log indices
   ansible.builtin.uri:
     url: "{{ elk_elasticsearch_url }}/{{ item }}"
@@ -95,6 +98,7 @@
   ansible.builtin.debug:
     msg:
       - "Kibana {{ elk_kibana.json.version.number }}: {{ elk_kibana_url }} (data view {{ elk_data_view_pattern }})"
+      - "Dashboard: {{ elk_kibana_url }}/app/dashboards#/view/{{ elk_dashboard_id }}"
       - "Elasticsearch heap: {{ (elk_info.results[0].json.nodes.values() | first).jvm.mem.heap_max_in_bytes
                                 // 1048576 }} MB"
       - "Logstash Beats input: {{ elk_logstash_bind }}:5044 (from Minikube: host.minikube.internal:5044)"

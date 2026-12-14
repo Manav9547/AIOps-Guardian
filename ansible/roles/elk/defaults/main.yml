@@ -23,3 +23,7 @@ elk_kibana_timeout: 300
 # (commit 31) can refer to.
 elk_data_view_id: app-logs
 elk_data_view_pattern: app-logs-*
+
+# Commit 31: Kibana dashboard imported by the role (tasks/dashboards.yml).
+elk_dashboard_file: "{{ elk_repo_dir }}/elk/kibana/dashboard.ndjson"
+elk_dashboard_id: aiops-booking-activity
