@@ -1,0 +1,23 @@
+# Prometheus in the cluster (README "Pinned versions": prometheus-community/prometheus 25.x).
+monitoring_chart_repo: https://prometheus-community.github.io/helm-charts
+monitoring_chart_version: 25.30.2      # Prometheus v2.55.1
+monitoring_namespace: monitoring
+monitoring_release: prometheus
+monitoring_kube_context: minikube
+monitoring_bin_dir: "{{ ansible_env.HOME }}/.local/bin"
+
+# The guide: keep 6 hours. Enough for a demo day and for the guardian, which
+# only looks at the last few minutes; small enough for a laptop.
+monitoring_retention: 6h
+monitoring_storage: 2Gi
+
+# The guardian's queries use rate(...[1m]) and deriv(...[3m]): a rate needs at
+# least two samples in its window, so scrape well under 1 min (chart default: 1m).
+monitoring_scrape_interval: 15s
+
+# Linux: Prometheus UI on this NodePort of the Minikube IP. 0 = ClusterIP only
+# (macOS/Windows: kubectl -n monitoring port-forward svc/prometheus-server 9090:80).
+monitoring_nodeport: "{{ 30090 if ansible_system == 'Linux' else 0 }}"
+
+# Seconds to wait for the cAdvisor targets to be scraped (UP) after an install.
+monitoring_targets_timeout: 180
