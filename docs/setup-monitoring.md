@@ -31,7 +31,31 @@ only when the chart version or the values differ.
 | `kubernetes-apiservers`, `kubernetes-nodes`, `kubernetes-service-endpoints`, `prometheus` | chart defaults |
 
 The booking pods are picked up once their chart has the scrape annotations
-(commit 30).
+(commit 30). `helm/booking` sets them on the pod template (`metrics.scrape`,
+on by default):
+
+```yaml
+prometheus.io/scrape: "true"
+prometheus.io/port: "8000"
+prometheus.io/path: /metrics
+```
+
+Check that every booking-api pod is a target and UP (one line per pod; the HPA
+adds and removes pods, and Prometheus follows within a scrape interval):
+
+```bash
+kubectl get --raw '/api/v1/namespaces/monitoring/services/prometheus-server:http/proxy/api/v1/targets?state=active' \
+  | python3 -c 'import json,sys; [print(t["labels"]["pod"], t["health"], t["lastError"]) for t in json.load(sys.stdin)["data"]["activeTargets"] if t["labels"]["job"]=="kubernetes-pods"]'
+```
+
+Measured with ~8 req/s of steady traffic: all five queries below return data,
+and so do the two signals that come from the Kubernetes API (pod restarts, and
+seconds since the `aiops/deployed-at` stamp).
+
+**Memory slope right after a deploy.** New pods grow while they warm up: about
+200 KB/s for the first ~3 minutes, then about 0. That is the same as the
+starting leak threshold (200 KB/s), so the leak rule must not act on pods younger
+than ~5 minutes, or a normal deploy can look like a leak.
 
 ## Check
 
