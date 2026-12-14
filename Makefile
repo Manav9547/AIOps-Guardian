@@ -154,8 +154,24 @@ check-docker-user:
 		echo "Set DOCKER_USER to your Docker Hub username: make $(MAKECMDGOALS) DOCKER_USER=<user>" >&2; exit 1; \
 	fi
 
-check-blocked: ## Fail if $(TAG) is in booking/blocked-versions (commit 41)
-	$(call todo,41)
+# Commit 41. The guardian adds the tag of every release it rolls back to the
+# booking/blocked-versions ConfigMap (commit 40, one key per tag). No ConfigMap
+# yet = nothing blocked. Any other error stops the build: a check that cannot
+# run must not let a blocked tag through.
+check-blocked: ## Fail if $(TAG) is in booking/blocked-versions (the guardian rolled it back)
+	@set -euo pipefail; \
+	[[ "$(TAG)" =~ ^[A-Za-z0-9._-]+$$ ]] || { echo "check-blocked: odd image tag '$(TAG)'" >&2; exit 1; }; \
+	if ! entry=$$($(KUBECTL) -n $(NAMESPACE) get configmap blocked-versions \
+			-o "jsonpath={.data['$(TAG)']}" 2>&1); then \
+		if grep -q NotFound <<<"$$entry"; then echo "check-blocked: $(TAG) ok (no blocked-versions yet)"; exit 0; fi; \
+		echo "check-blocked: cannot read blocked-versions, not deploying: $$entry" >&2; exit 1; \
+	fi; \
+	if [ -z "$$entry" ]; then echo "check-blocked: $(TAG) ok (not blocked)"; exit 0; fi; \
+	echo "check-blocked: REFUSING TO DEPLOY $(TAG): the guardian rolled this release back." >&2; \
+	echo "  $$entry" >&2; \
+	echo "  Fix the bug and push a new commit (new tag). To deploy this exact build anyway:" >&2; \
+	echo "    kubectl -n guardian exec deploy/guardian -- python -m guardian.actions unblock $(TAG) --apply" >&2; \
+	exit 1
 
 ##@ Deploy
 
