@@ -109,3 +109,46 @@ For commit 35:
   2–3 min. The leak rule must ignore samples where `youngest_pod_age_s < 300`.
 - The CPU hog never reaches 0.8 cores, even in its own pod. Use `cpu_max`
   with a threshold of about 0.5.
+
+## Rules (commit 35)
+
+`guardian/rules.py` runs ordered rules, and the first match wins. The control
+loop calls `label, confidence, source, reason = rules.diagnose(f)`.
+
+| # | Label | Fires when (defaults) | Guide's starting value |
+|---|---|---|---|
+| 1 | `bad_release` | err > 5 % and deploy < 600 s ago | same |
+| 2 | `memory_leak` | mem slope > 200 KB/s for 3 cycles in a row, err < 2 %, **youngest pod ≥ 300 s** | no pod-age guard |
+| 3 | `cpu_hog` | **busiest pod > 0.4 cores** and rps < 1.3 × B | average > 0.8 |
+| 4 | `slow_dependency` | p95 > 3 × B **and > 0.25 s**, CPU < 0.5 | no 0.25 s floor |
+| 5 | `overload` | rps > 1.5 × B, **CPU > 0.12**, err < 2 % | CPU > 0.6 |
+| 6 | `normal` | none of the above | |
+
+B is the baseline: 8 req/s and p95 20 ms, taken from `steady.jsonl`. Replace
+these with the Checkpoint 4 numbers. Every threshold can be set without a code
+change, through `GUARDIAN_<FIELD>` (for example `GUARDIAN_BASE_RPS=12` or
+`GUARDIAN_HOG_CPU_MAX=0.5`). The fields are in `Thresholds`.
+
+A missing feature never fires a rule. If nothing fires and a feature is
+missing, the label is `normal` with confidence 0.5.
+
+Labels per cycle on the recordings (`.` = normal, L = leak, H = CPU hog, S = slow dependency):
+
+```
+steady           ........................
+leak_under_load  ..........LLLLLLLLLLLLLLLLLLLL   (never overload)
+cpu_hog          ...HHHHHHHHHHHHHHHHHH
+slow_db          .SSSSSSSSSSSSSSSSSSSS
+restarts         ..........................................
+deploy           ..........................................   (warm-up is not a leak)
+```
+
+**Still to tune.** There is no recording of overload or of a bad release yet.
+The tests change steady samples for both.
+- `overload_cpu = 0.12` is the HPA target (60 % of the 200m request). The
+  guide's 0.6 cores is never reached, because steady traffic uses about 0.02
+  cores per pod. Check it against a `make load-rush` run (Checkpoint 4).
+- At the rush peak, p95 rises about 10 × (B's note in `load/rush.js`). If that
+  goes above 0.25 s while CPU stays under 0.5, rule 4 fires before rule 5.
+  Record a rush and check.
+- The bad-release fixture comes with the demo image (commit 43).
