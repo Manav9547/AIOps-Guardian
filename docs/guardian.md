@@ -152,3 +152,63 @@ The tests change steady samples for both.
   goes above 0.25 s while CPU stays under 0.5, rule 4 fires before rule 5.
   Record a rush and check.
 - The bad-release fixture comes with the demo image (commit 43).
+
+## Control loop (commit 38)
+
+`python -m guardian.main` is the guardian chart's command. It runs a cycle
+every 10 s.
+
+1. Read `guardian-control` (`guardian/control.py`) to get `paused` and `dry_run`.
+2. Take a sample, then build the features and the diagnosis.
+3. Log the decision.
+4. Unless paused, in cooldown or in lockout, run `actions.apply(label, dry_run=..., since_deploy_s=...)`.
+
+| Rule | How |
+|---|---|
+| One action at a time | Actions run in the loop's own thread, at most one per cycle. |
+| 90 s cooldown | After any action: also a failed one, and also in dry-run, so dry-run logs what live would do. |
+| No second rollback within 10 min | The lockout starts when `result.rolled_back` is true, which includes a rollback where helm failed half-way. During the lockout, a `bad_release` is skipped. A leak or CPU hog gets a rolling restart instead of a rollback: `apply()` is called without the deploy age. |
+| HPA floor after a rollback | `actions.rollback()` re-applies the floor that was live before it (commit 36). |
+| Pause | Decisions are logged, and nothing is done. The guardian acts within one cycle of `paused: "false"`. |
+| Dry-run | Actions only report what they would do. A dry-run rollback starts no lockout. |
+| Control unreadable or malformed | The guardian keeps the last `paused` value and switches to dry-run. Before the first good read, it is not paused and in dry-run. A `control` WARNING line gives the reason. |
+| SIGTERM | The current cycle and its action finish, then the guardian exits. |
+
+Settings: `GUARDIAN_INTERVAL_S` (10), `GUARDIAN_COOLDOWN_S` (90),
+`GUARDIAN_LOCKOUT_S` (600), `GUARDIAN_HEARTBEAT_S` (60). From the chart:
+`GUARDIAN_CONTROL_NAMESPACE` and `GUARDIAN_CONTROL_CONFIGMAP`.
+
+### Decision log
+
+One JSON line per event on stdout, in the same shape as the app's logs. That
+means Logstash takes the event's time from `time` (the guide's example says `ts`).
+
+| `event` | When |
+|---|---|
+| `start`, `stop` | the loop starts or exits; `start` lists the thresholds |
+| `control` | `paused` or `dry_run` changed, or the ConfigMap could not be read (WARNING) |
+| `decision` | the diagnosis changed |
+| `heartbeat` | every 60 s while the diagnosis stays the same |
+| `action` | an action ran, or would have run in dry-run: `action`, `result` (`ok`/`failed`), `detail`, `rolled_back`, `bad_tag`, ... |
+| `skipped` | an action was held back because the guardian is paused or in lockout; logged once per reason, not every cycle |
+| `error` | a cycle failed; the loop continues |
+
+Every line also has `diagnosis`, `confidence`, `source`, `reason` and
+`features`. While a cooldown or lockout runs, it also has `cooldown_left_s` or
+`lockout_left_s`.
+
+```json
+{"time": "2026-12-11T10:42:07.512Z", "level": "INFO", "component": "guardian", "event": "action",
+ "message": "memory_leak -> restart (ok): restarted deployment/booking-api (rolling)",
+ "diagnosis": "memory_leak", "confidence": 1.0, "source": "rules", "reason": "memory +421 KB/s for 3 cycles",
+ "features": {"rps": 12.6, "p95_s": 0.017, "err": 0.0, "cpu": 0.02, "mem_slope": 420815, "restarts": 0,
+              "since_deploy_s": 908},
+ "action": "restart", "dry_run": false, "result": "ok", "rolled_back": false, "cooldown_s": 90}
+```
+
+Run it locally against Minikube, using `~/.kube/config`, Prometheus's NodePort
+and the guardian chart's ConfigMap:
+
+```bash
+GUARDIAN_PROM_URL=http://$(minikube ip):30090 GUARDIAN_ADMIN_TOKEN=... .venv/bin/python -m guardian.main
+```
