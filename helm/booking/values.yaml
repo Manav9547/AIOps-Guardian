@@ -49,6 +49,13 @@ resources:
     cpu: "1"           # room for the cpu_hog child process (one core)
     memory: 512Mi      # memory_leak (~400 KB/s) reaches this in ~20 min, then OOMKilled
 
+# Prometheus scraping of the app's own /metrics (commit 30): request counts,
+# latency histogram and search-queue gauges, labelled namespace/pod by
+# Prometheus. CPU and memory come from cAdvisor, not from here.
+metrics:
+  scrape: true
+  path: /metrics
+
 probes:
   # GET /: up to 2 min to start (the app waits for Postgres before serving HTTP;
   # a first install pulls the Postgres image). Liveness only starts after this

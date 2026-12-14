@@ -31,6 +31,13 @@ spec:
         # `helm rollback` restores the old revision's stamp.
         aiops/deployed-at: {{ .Values.deploy.at | toString | quote }}
         aiops/deployed-by: {{ .Values.deploy.by | quote }}
+        {{- if .Values.metrics.scrape }}
+        # Prometheus (commit 30): the chart's kubernetes-pods job scrapes every pod
+        # with these annotations and labels the series with namespace and pod.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: {{ .Values.metrics.path | quote }}
+        {{- end }}
         {{- with .Values.vault }}
         {{- if .enabled }}
         # Vault Agent (commit 24): an init container writes /vault/secrets/db and
