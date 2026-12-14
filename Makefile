@@ -51,7 +51,7 @@ endef
         images push check-docker-user check-blocked \
         deploy-booking booking-health jenkins-kube-access deploy-guardian smoke load-steady load-rush filebeat \
         vault-forward vault-dockerhub-user \
-        guardian-pause guardian-resume guardian-dry-run guardian-live \
+        guardian-pause guardian-resume guardian-dry-run guardian-live guardian-status \
         demo-reset
 
 ##@ General
@@ -256,17 +256,46 @@ filebeat: ## Ship booking/guardian pod logs to Logstash on this machine (commit 
 
 ##@ Guardian control
 
-guardian-pause: ## Stop all guardian actions within one cycle (commit 44)
-	$(call todo,44)
+# Commit 44. These edit guardian/guardian-control (helm/guardian); the guardian
+# reads it at the start of every 10 s cycle (guardian/control.py) and logs a
+# "control" event when it changes. Each target waits for that event, so when it
+# returns the guardian has obeyed. An action already running (e.g. a rollback)
+# finishes first. Pause also stops the seasonal pre-scaler (commit 42).
+# $(1) key, $(2) value, $(3) what it means.
+define guardian_control
+	@set -euo pipefail; \
+	cur=$$($(KUBECTL) -n guardian get configmap guardian-control -o jsonpath='{.data.$(1)}' 2>&1) \
+		|| { echo "$@: cannot read guardian/guardian-control (is the guardian deployed?): $$cur" >&2; exit 1; }; \
+	if [ "$$cur" = "$(2)" ]; then echo "$@: already $(1)=$(2): $(3)"; exit 0; fi; \
+	since=$$(date -u +%Y-%m-%dT%H:%M:%SZ); t0=$$(date +%s); \
+	$(KUBECTL) -n guardian patch configmap guardian-control --type merge -p '{"data":{"$(1)":"$(2)"}}' >/dev/null; \
+	for i in $$(seq 1 30); do \
+		if $(KUBECTL) -n guardian logs deploy/guardian -c guardian --since-time=$$since 2>/dev/null \
+				| grep -q -E '"event": "control".*"$(1)": $(2)'; then \
+			echo "$@: $(1)=$(2), confirmed by the guardian after $$(( $$(date +%s) - t0 )) s: $(3)"; exit 0; \
+		fi; \
+		sleep 1; \
+	done; \
+	echo "$@: $(1)=$(2) is set, but the guardian has not confirmed it within 30 s (is it running?)" >&2; exit 1
+endef
 
-guardian-resume: ## Resume guardian actions (commit 44)
-	$(call todo,44)
+guardian-pause: ## Stop all guardian actions within one cycle (decisions are still logged)
+	$(call guardian_control,paused,true,no actions until make guardian-resume)
 
-guardian-dry-run: ## Guardian only logs what it would do (commit 44)
-	$(call todo,44)
+guardian-resume: ## Resume guardian actions
+	$(call guardian_control,paused,false,acting again)
 
-guardian-live: ## Guardian takes real actions (commit 44)
-	$(call todo,44)
+guardian-dry-run: ## Guardian only logs what it would do
+	$(call guardian_control,dry_run,true,actions are only logged)
+
+guardian-live: ## Guardian takes real actions
+	$(call guardian_control,dry_run,false,actions are REAL (rollback, restart, floor, slots, cache))
+
+guardian-status: ## Show pause/dry-run and the guardian's latest decisions and actions
+	@$(KUBECTL) -n guardian get configmap guardian-control -o jsonpath='guardian-control: paused={.data.paused} dry_run={.data.dry_run}{"\n"}'
+	@$(KUBECTL) -n guardian logs deploy/guardian -c guardian --tail=500 2>/dev/null \
+		| grep -E '"event": "(decision|action|skipped|prescale|control|error)"' | tail -n 8 \
+		| sed -E 's/.*"time": "([^"]+)".*"event": "([^"]+)", "message": "([^"]*)".*/\1  \2  \3/' | cut -c1-160
 
 ##@ Demo
 

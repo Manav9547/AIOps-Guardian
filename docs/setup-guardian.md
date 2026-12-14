@@ -53,6 +53,29 @@ kubectl -n guardian logs deploy/guardian -f | grep -E '"event": "(decision|actio
 never un-pauses the guardian or takes it out of dry-run. Change them with
 `make guardian-pause|resume|dry-run|live` (commit 44).
 
+## Pause and dry-run (commit 44)
+
+| Target | Sets | Then the guardian |
+|---|---|---|
+| `make guardian-pause` | `paused=true` | takes no action at all (also no pre-scaling); still logs decisions and `skipped` |
+| `make guardian-resume` | `paused=false` | acts again |
+| `make guardian-dry-run` | `dry_run=true` | only logs what it would do |
+| `make guardian-live` | `dry_run=false` | really rolls back, restarts, sets floor, slots, cache |
+| `make guardian-status` | (reads) | prints both settings and the latest decisions and actions |
+
+Each target edits `guardian-control` and returns only when the guardian has
+logged the change (its `control` event), so "paused" means it has obeyed. The
+guardian reads the ConfigMap at the start of every 10 s cycle; an action
+already running (e.g. a 30 s rollback) finishes first. Setting a value it
+already has returns at once.
+
+Measured: each target was confirmed in 7–11 s (one cycle). With the guardian
+live, the `slow_db` fault on and steady load: it turned cache mode on; then
+`make guardian-pause` and cache mode turned off by hand. The guardian kept
+diagnosing `slow_dependency` (p95 2.6 s) and logged `skipped: guardian paused`,
+with no action for 150 s, well past the 90 s cooldown. After
+`make guardian-resume` it acted again in the same cycle.
+
 ## Permissions
 
 Namespace `booking` only. The guide's list, plus two kinds it misses; each
