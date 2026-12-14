@@ -5,11 +5,12 @@
 // credentials come from Vault through a read-only AppRole (commit 25). A k6
 // smoke test checks the deployed app (commit 32). The guardian is built too and
 // deployed as its own release; a commit that only changes the guardian deploys
-// only the guardian (commit 39, ci/changed.sh).
+// only the guardian (commit 39, ci/changed.sh). A commit whose image the
+// guardian rolled back is refused before it is built again (commit 41).
 //
 // Every stage calls a make target, so any stage can be run by hand when
 // debugging. Later commits add the remaining stages of the guide's pipeline:
-//   Train model (48) · Blocked tag? (41)
+//   Train model (48)
 //
 // Needs (docs/setup-jenkins.md):
 //   section 10: Jenkins credential id `vault-approle` (Vault AppRole role_id + secret_id;
@@ -75,6 +76,15 @@ pipeline {
         stage('Test') {
             steps {
                 sh 'make test'
+            }
+        }
+
+        stage('Blocked tag?') {
+            steps {
+                // Commit 41: stop at once if the guardian rolled this commit's
+                // image back (booking/blocked-versions, commit 40). Before build
+                // and push, so a blocked build never overwrites `latest` either.
+                sh 'make check-blocked TAG=$TAG'
             }
         }
 

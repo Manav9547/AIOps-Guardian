@@ -129,3 +129,27 @@ effect on every pod within a second.
 CPU per pod was 0.012 cores at that rate. During a `make load-rush` peak
 (~106 req/s, 2 pods) it was ~0.25 cores, so the overload rule's 0.12 cores
 separates the two.
+
+## Blocked image tags in the pipeline (commit 41)
+
+After a real rollback the guardian adds the tag it rolled back from to
+`booking/blocked-versions` (commit 40). The Jenkins stage **Blocked tag?**
+(`make check-blocked TAG=<sha>`) runs right after the tests, before the images
+are built and pushed (so a blocked build never overwrites `latest` either):
+
+```
+check-blocked: REFUSING TO DEPLOY c8a8475092e2: the guardian rolled this release back.
+  {"blocked_at": "2026-12-14T18:27:43Z", "by": "guardian", "diagnosis": "bad_release", "revision": 23, "rolled_back_to": "f9e411f828aa"}
+  Fix the bug and push a new commit (new tag). To deploy this exact build anyway:
+    kubectl -n guardian exec deploy/guardian -- python -m guardian.actions unblock c8a8475092e2 --apply
+```
+
+| Case | Result |
+|---|---|
+| tag not in the ConfigMap, or no ConfigMap yet | passes |
+| tag blocked | fails with the message above |
+| cluster or ConfigMap unreadable | fails ("cannot read blocked-versions, not deploying") |
+
+Measured: a real rollback from the guardian pod blocked `c8a8475092e2`;
+`check-blocked` refused it and passed `f9e411f828aa`; after `unblock` it
+passed again.
