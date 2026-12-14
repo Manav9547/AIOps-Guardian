@@ -72,3 +72,40 @@ Inside the cluster, it uses its ServiceAccount and
 `guardian/tests/test_collector.py` runs in `make test` without a cluster.
 Prometheus is a local HTTP server with canned answers, and the Kubernetes API
 is faked.
+
+## Features (commit 34)
+
+`guardian/features.py` turns each sample into the 7-feature vector that the
+rules (commit 35) and the model (commit 49) use. The control loop calls
+`features.build(collector.sample())`. `ml/collect.py` passes recorded samples
+through `features.replay()`, so training and live use the same code.
+
+| Feature | From the sample |
+|---|---|
+| `rps`, `cpu`, `mem_slope` | as collected |
+| `p95_s`, `err` | as collected, or 0 when there is no traffic (< 0.05 req/s) |
+| `restarts` | rise in restarts per pod over the last 5 min. Pods that appear after the guardian starts count from 0. Restarts from before it started do not count. Replaced pods are not a drop. |
+| `since_deploy_s` | as collected, capped at 3600 s, so the chart's `"0"` stamp is "long ago" |
+
+A feature the collector could not read stays `None` and is listed in
+`missing`. `vector()` refuses an incomplete sample.
+
+### What the recorded scenarios look like
+
+These come from `guardian/tests/fixtures/`, real samples from Minikube with
+steady traffic of 8 req/s:
+
+| Scenario | What changes |
+|---|---|
+| steady | 8 req/s, p95 ≈ 20 ms, err 0, cpu ≈ 0.01, mem slope ≈ a few KB/s |
+| leak under load | mem slope ≈ 420 KB/s, rps 1.6 × baseline, err 0, cpu low |
+| CPU hog (one pod) | busiest pod 0.5–0.65 cores, average 0.1–0.2 (the HPA scales out) |
+| slow DB | p95 ≈ 735 ms (about 37 × baseline), cpu ≈ 0.01 |
+| restarts | 0 → 1 → 2, back to 1 five minutes after the first crash |
+| deploy | `since_deploy_s` resets; new pods grow > 200 KB/s until about 2 min old |
+
+For commit 35:
+- New pods (after a deploy, or an HPA scale-out) look like a leak for about
+  2–3 min. The leak rule must ignore samples where `youngest_pod_age_s < 300`.
+- The CPU hog never reaches 0.8 cores, even in its own pod. Use `cpu_max`
+  with a threshold of about 0.5.
