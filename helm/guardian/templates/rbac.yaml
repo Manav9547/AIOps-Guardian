@@ -1,0 +1,88 @@
+{{- /*
+Guardian permissions (guide, commit 37). Roles, not ClusterRoles: the guardian
+can touch namespace booking and read its own control ConfigMap, nothing else.
+`helm rollback booking` re-applies every object of the booking release, so the
+booking Role covers each kind in helm/booking (and Helm's release Secrets).
+*/ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: guardian
+  namespace: {{ .Values.target.namespace }}
+  labels:
+    {{- include "guardian.labels" . | nindent 4 }}
+rules:
+  # Restart counts, pod status; pod IPs for the /admin calls.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  # Rolling restart, rollback; the aiops/deployed-at stamp.
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, patch]
+  # HPA floor.
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, patch]
+  # Helm release storage (sh.helm.release.v1.booking.vN): history, rollback.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, create, update]
+  # Objects re-applied by helm rollback; blocked-versions ConfigMap (commit 40).
+  # serviceaccounts is not in the guide's list, but helm/booking has one
+  # (booking-api, for Vault): without it the rollback fails on that object.
+  - apiGroups: [""]
+    resources: [services, configmaps, persistentvolumeclaims, serviceaccounts]
+    verbs: [get, list, patch, create]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, patch, create]
+  # Not in the guide's list either: `helm rollback --wait` finds the new pods
+  # of a Deployment through its ReplicaSets. Read-only.
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: guardian
+  namespace: {{ .Values.target.namespace }}
+  labels:
+    {{- include "guardian.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: guardian
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+---
+# guardian-control (pause, dry-run): read only that one ConfigMap.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: guardian-control-reader
+  labels:
+    {{- include "guardian.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [guardian-control]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: guardian-control-reader
+  labels:
+    {{- include "guardian.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: guardian-control-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}

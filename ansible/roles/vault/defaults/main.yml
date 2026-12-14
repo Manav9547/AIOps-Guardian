@@ -25,5 +25,10 @@ vault_booking_service_accounts:
   - booking-api
 vault_booking_token_ttl: 1h
 
+# Kubernetes auth role "guardian" (helm/guardian, commit 37): the guardian's
+# service account may read only secret/booking/admin (the /admin token).
+vault_guardian_service_account: guardian
+vault_guardian_namespace: guardian
+
 # Jenkins AppRole (commit 25): read-only on secret/jenkins/*.
 vault_jenkins_token_ttl: 20m

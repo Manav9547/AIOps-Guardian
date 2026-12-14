@@ -1,0 +1,10 @@
+apiVersion: v2
+name: guardian
+description: >-
+  AIOps guardian: watches the booking release and acts on it. Its own release
+  in namespace `guardian`, so `helm rollback booking` never rolls the guardian
+  back with it.
+type: application
+version: 0.1.0
+# The real version is the image tag (12-char commit SHA), set per deploy (commit 39).
+appVersion: "dev"

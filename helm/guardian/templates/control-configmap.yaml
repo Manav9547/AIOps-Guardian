@@ -1,0 +1,18 @@
+{{- /*
+guardian-control: the guardian reads it every cycle (commit 38).
+  paused   "true": no actions at all (decisions are still logged)
+  dry_run  "true": actions are only logged, nothing is changed
+The live values win over values.yaml, so `helm upgrade` (every guardian deploy,
+commit 39) keeps whatever `make guardian-pause|dry-run|...` set (commit 44).
+*/ -}}
+{{- $existing := (lookup "v1" "ConfigMap" .Release.Namespace "guardian-control") | default dict -}}
+{{- $data := (get $existing "data") | default dict -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardian-control
+  labels:
+    {{- include "guardian.labels" . | nindent 4 }}
+data:
+  paused: {{ (get $data "paused") | default (.Values.control.paused | toString) | quote }}
+  dry_run: {{ (get $data "dry_run") | default (.Values.control.dryRun | toString) | quote }}
