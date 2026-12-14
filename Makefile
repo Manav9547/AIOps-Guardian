@@ -252,7 +252,21 @@ load-steady: ## Constant load for the baseline (STEADY_RPS=8, STEADY_DURATION=5m
 		$(if $(STEADY_RPS),-e STEADY_RPS=$(STEADY_RPS)) $(if $(STEADY_DURATION),-e STEADY_DURATION=$(STEADY_DURATION)) \
 		load/steady.js
 
+# Commit 42: before k6 starts, the run is recorded in guardian/guardian-loadprofile:
+# its start is the "midnight" of the guardian's day clock, and the list of runs
+# is what the seasonal pre-scaler learns from (finished runs only). Without the
+# guardian namespace the load still runs.
 load-rush: ## One day compressed into 10 min with a peak at 10:00 (RUSH_PEAK_RPS, RUSH_MINUTES)
+	@set -euo pipefail; \
+	start=$$(date +%s); secs=$$(( $(or $(RUSH_MINUTES),10) * 60 )); \
+	runs=$$($(KUBECTL) -n guardian get configmap guardian-loadprofile -o jsonpath='{.data.runs}' 2>/dev/null || true); \
+	runs=$$(echo $$runs $$start:$$secs | tr ' ' '\n' | tail -n 20 | xargs); \
+	if $(KUBECTL) -n guardian create configmap guardian-loadprofile --dry-run=client -o yaml \
+			--from-literal=day_start=$$start --from-literal=day_seconds=$$secs --from-literal=runs="$$runs" \
+		| $(KUBECTL) label --local -f - app.kubernetes.io/part-of=aiops-guardian -o yaml \
+		| $(KUBECTL) apply -f - >/dev/null 2>&1; then \
+		echo "load-rush: day starts $$start ($$secs s); guardian-loadprofile has $$(wc -w <<<"$$runs") run(s)"; \
+	else echo "load-rush: could not record the run in guardian/guardian-loadprofile (no pre-scaling)" >&2; fi
 	$(K6) run -e BASE_URL=$(BOOKING_URL) \
 		$(if $(RUSH_PEAK_RPS),-e RUSH_PEAK_RPS=$(RUSH_PEAK_RPS)) $(if $(RUSH_MINUTES),-e RUSH_MINUTES=$(RUSH_MINUTES)) \
 		load/rush.js

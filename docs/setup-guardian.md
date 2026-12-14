@@ -2,6 +2,7 @@
 
 The guardian is its own Helm release, `guardian` in namespace `guardian`
 (`helm/guardian`), so `helm rollback booking` never rolls the guardian back.
+Seasonal pre-scaling (commit 42): [setup-prescale.md](setup-prescale.md).
 
 ## Build and deploy (commit 39)
 
