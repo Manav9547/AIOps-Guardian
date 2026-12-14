@@ -32,6 +32,13 @@ DEPLOY_TIMEOUT ?= 5m
 # a global environment variable). Only evaluated by the targets that use it.
 VAULT_NODEPORT ?= 30820
 VAULT_ADDR     ?= http://$(shell $(KUBECTL) get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null):$(VAULT_NODEPORT)
+# Load tests (commit 32). k6 from PATH if installed, else the pinned image with
+# host networking (Linux; it reaches the Minikube IP). BOOKING_URL is the
+# booking-api NodePort; macOS/Windows: BOOKING_URL=$$(minikube service -n booking booking-api --url).
+K6_IMAGE         ?= grafana/k6:0.54.0
+K6               ?= $(shell command -v k6 >/dev/null 2>&1 && echo k6 || echo "docker run --rm -i --network host -u $$(id -u):$$(id -g) -v $(CURDIR)/load:$(CURDIR)/load:ro -w $(CURDIR) $(K6_IMAGE)")
+BOOKING_NODEPORT ?= 30080
+BOOKING_URL      ?= http://$(shell $(KUBECTL) get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null):$(BOOKING_NODEPORT)
 
 define todo
 	@echo "make $@: not implemented yet (added in commit $(1))" >&2; exit 1
@@ -42,7 +49,7 @@ endef
         lint test ci-clean \
         train \
         images push check-docker-user check-blocked \
-        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke filebeat \
+        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke load-steady load-rush filebeat \
         vault-forward vault-dockerhub-user \
         guardian-pause guardian-resume guardian-dry-run guardian-live \
         demo-reset
@@ -202,8 +209,21 @@ jenkins-kube-access: ## (sudo) let the jenkins user run kubectl/helm against thi
 deploy-guardian: ## helm upgrade the separate guardian release (commit 39)
 	$(call todo,39)
 
-smoke: ## Post-deploy smoke test with k6 (commit 32)
-	$(call todo,32)
+# Commit 32. Every endpoint, zero failed requests allowed; fails the build otherwise.
+# Checkpoint 3 (during a rollout): make smoke SMOKE_DURATION=3m
+smoke: ## Post-deploy smoke test with k6: every endpoint, no failed request (SMOKE_DURATION=30s)
+	$(K6) run --quiet -e BASE_URL=$(BOOKING_URL) \
+		$(if $(SMOKE_DURATION),-e SMOKE_DURATION=$(SMOKE_DURATION)) load/smoke.js
+
+load-steady: ## Constant load for the baseline (STEADY_RPS=8, STEADY_DURATION=5m)
+	$(K6) run -e BASE_URL=$(BOOKING_URL) \
+		$(if $(STEADY_RPS),-e STEADY_RPS=$(STEADY_RPS)) $(if $(STEADY_DURATION),-e STEADY_DURATION=$(STEADY_DURATION)) \
+		load/steady.js
+
+load-rush: ## One day compressed into 10 min with a peak at 10:00 (RUSH_PEAK_RPS, RUSH_MINUTES)
+	$(K6) run -e BASE_URL=$(BOOKING_URL) \
+		$(if $(RUSH_PEAK_RPS),-e RUSH_PEAK_RPS=$(RUSH_PEAK_RPS)) $(if $(RUSH_MINUTES),-e RUSH_MINUTES=$(RUSH_MINUTES)) \
+		load/rush.js
 
 # For hosts that cannot reach the Minikube IP (Docker Desktop on macOS/Windows):
 # keep it running in a terminal while Jenkins builds or while you use the UI.
