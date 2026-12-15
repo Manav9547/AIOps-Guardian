@@ -3,7 +3,7 @@
     while running:
         ctl = control.read()                          # paused, dry_run (ConfigMap)
         f   = features.build(collector.sample())
-        label, confidence, source, reason = diagnose(f)
+        label, confidence, source, reason = diagnose(f)   # model or rules (classifier.py)
         log the decision when the label changes, plus a heartbeat every minute
         if not paused and label != normal and the cooldown is over:
             result = actions.apply(label, dry_run, since_deploy_s)
@@ -22,6 +22,11 @@ Rules of the loop:
     that was live before it (commit 36), so the loop does not do it again.
   * Paused: decisions are still logged, nothing is done. Dry-run: actions
     only say what they would do. Both are read every cycle (control.py).
+
+Diagnosis (commit 49): classifier.HybridDiagnoser. The model decides when its
+confidence is >= 0.6 and its class passes an evidence check; otherwise the
+rules do. Every decision line says which: "source": "ml" or "rules", with
+"confidence" (0-1) and the reason, e.g. "model unsure: cpu_hog 0.48 < 0.60".
 
 Decision log: one JSON line per event on stdout; Filebeat ships it to Kibana.
 
@@ -195,8 +200,10 @@ class Guardian:
 
     def run(self, max_cycles: int | None = None) -> None:
         t = getattr(self.diagnoser, "t", None)  # the rules' Thresholds
+        describe = getattr(self.diagnoser, "describe", None)  # the model, if any (commit 49)
         self.log.emit("start", "guardian started", interval_s=self.cfg.interval_s, cooldown_s=self.cfg.cooldown_s,
-                      lockout_s=self.cfg.lockout_s, thresholds=asdict(t) if t is not None else None)
+                      lockout_s=self.cfg.lockout_s, thresholds=asdict(t) if t is not None else None,
+                      **(describe() if describe else {}))
         n = 0
         while not self.stopping.is_set():
             started = self.monotonic()
@@ -274,13 +281,14 @@ def main() -> None:
     logging.basicConfig(level=logging.WARNING, handlers=[handler])
 
     from guardian.actions import Actions  # B's modules; imported here so tests can use fakes
+    from guardian.classifier import HybridDiagnoser
     from guardian.loadmgr import LoadManager
 
     actions = Actions()
     # GUARDIAN_PRESCALE=off turns the seasonal pre-scaler (commit 42) off.
     loadmgr = None if os.environ.get("GUARDIAN_PRESCALE", "on") == "off" else LoadManager(actions)
     g = Guardian(collector=Collector(), actions=actions, control=ControlReader(), cfg=LoopConfig.from_env(),
-                 loadmgr=loadmgr)
+                 diagnoser=HybridDiagnoser.from_env(), loadmgr=loadmgr)
     signal.signal(signal.SIGTERM, g.stop)
     signal.signal(signal.SIGINT, g.stop)
     g.run()

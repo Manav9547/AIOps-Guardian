@@ -80,7 +80,7 @@ class Thresholds:
 class Diagnosis(NamedTuple):
     label: str
     confidence: float
-    source: str  # "rules"; "ml" from commit 49
+    source: str  # "rules" or "ml" (classifier.py, commit 49)
     reason: str
 
 
