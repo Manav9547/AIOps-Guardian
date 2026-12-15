@@ -303,3 +303,37 @@ warm-up growth shows more sharply. The rule thresholds (commit 35) were tuned
 on `[3m]`. Check the leak rule (200 KB/s, 3 cycles, pods ≥ 5 min) against the
 first collected runs. The recorded test fixtures in `guardian/tests/fixtures`
 are still from `[3m]`.
+
+## Training (commit 47)
+
+```bash
+uv pip install --python .venv/bin/python -r ml/requirements.txt   # scikit-learn 1.9
+.venv/bin/python -m ml.train        # ml/data/training.csv, or the *-part*.csv files merged
+```
+
+- **Model:** a random forest (200 trees, balanced class weights) on the 7
+  features, as in the guide.
+- **Evaluation:** 4-fold `GroupKFold` by `run_id`. All windows of a run, and
+  both labels of a rush run, land in the same fold, so the score measures
+  runs the model has never seen.
+- **Prints:** the accuracy of each fold, `accuracy <mean> ± <spread> over 4
+  folds`, a confusion matrix of the cross-validated predictions, and the
+  accuracy per load level (the peak-load runs included).
+- **Final model:** fitted on all runs and saved to `guardian/model.joblib` as
+  `{model, features, labels, cv, trained_on, sklearn}`. It is not committed
+  (`*.joblib` is gitignored); CI builds it with `make train` (commit 48), and
+  commit 48 gates on `cv["mean"]`.
+
+First result, **part 2 only** (27 runs, 426 windows, one machine):
+
+| | |
+|---|---|
+| Folds | 1.00, 0.87, 0.70, 0.71 |
+| Accuracy | **0.82 ± 0.12** |
+| By load | low 1.00, steady 0.96, rush 0.84, **peak 0.50** |
+
+Where it goes wrong: at 120 req/s, slow dependency, leak and overload windows
+are called `cpu_hog`, because every class has high CPU at peak. One
+leak-by-deploy run is called `bad_release`: part 2 has only 2 such runs, so
+in most folds the model has seen at most one. Retrain on both parts before
+setting commit 48's gate threshold.
