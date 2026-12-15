@@ -49,7 +49,7 @@ endef
         lint test ci-clean \
         train \
         images push check-docker-user check-blocked \
-        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke load-steady load-rush filebeat \
+        deploy-booking booking-health jenkins-kube-access deploy-guardian smoke load-steady load-rush load-rush-short collect filebeat \
         vault-forward vault-dockerhub-user \
         guardian-pause guardian-resume guardian-dry-run guardian-live guardian-status \
         demo-reset
@@ -270,6 +270,16 @@ load-rush: ## One day compressed into 10 min with a peak at 10:00 (RUSH_PEAK_RPS
 	$(K6) run -e BASE_URL=$(BOOKING_URL) \
 		$(if $(RUSH_PEAK_RPS),-e RUSH_PEAK_RPS=$(RUSH_PEAK_RPS)) $(if $(RUSH_MINUTES),-e RUSH_MINUTES=$(RUSH_MINUTES)) \
 		load/rush.js
+
+# Commit 45. Not recorded in guardian-loadprofile: training runs must not teach
+# the pre-scaler (commit 42) a 5-minute day.
+load-rush-short: ## 5-min compressed day for ML collection: normal + overload windows (STEADY_RPS, RUSH_PEAK_RPS)
+	$(K6) run -e BASE_URL=$(BOOKING_URL) \
+		$(if $(STEADY_RPS),-e STEADY_RPS=$(STEADY_RPS)) $(if $(RUSH_PEAK_RPS),-e RUSH_PEAK_RPS=$(RUSH_PEAK_RPS)) \
+		load/rush-short.js
+
+collect: ## Collect labelled ML windows, ~70 min: PART=1|2 LEAK_TAG=<sha> BAD_TAG=<sha> (commit 45)
+	$(or $(PYTHON),python3) -m ml.collect --part $(PART) --leak-tag $(LEAK_TAG) --bad-tag $(BAD_TAG) $(ARGS)
 
 # For hosts that cannot reach the Minikube IP (Docker Desktop on macOS/Windows):
 # keep it running in a terminal while Jenkins builds or while you use the UI.

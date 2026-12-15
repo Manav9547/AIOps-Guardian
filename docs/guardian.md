@@ -14,7 +14,7 @@ the Kubernetes API.
 | `p95_s` | s | `histogram_quantile(0.95, …http_request_duration_seconds_bucket…[1m])` |
 | `err` | ratio | 5xx share of requests over 1m, `or vector(0)` |
 | `cpu` | cores | `avg(rate(container_cpu_usage_seconds_total{…}[1m]))` per booking-api pod |
-| `mem_slope` | bytes/s | `max(deriv(container_memory_working_set_bytes{…}[3m]))` |
+| `mem_slope` | bytes/s | `max(deriv(container_memory_working_set_bytes{…}[1m]))` (was `[3m]` until commit 45) |
 | `restart_count` | count | sum of container `restartCount` over the booking-api pods |
 | `since_deploy_s` | s | now minus the `aiops/deployed-at` stamp on the Deployment's pod template |
 
@@ -255,3 +255,51 @@ List or unblock tags, for example after a wrong diagnosis:
 python -m guardian.actions blocked
 python -m guardian.actions unblock 0badc0ffee00 --apply      # without --apply: dry-run
 ```
+
+## ML data collection (commit 45)
+
+`ml/collect.py` runs the guide's short collection plan: **54 runs**, split by
+`--part 1` / `--part 2`, about 75 min per part. Each part runs 3
+`load/rush-short.js` runs (normal + overload) and 6 runs of each fault, at low
+(4 req/s), steady (8) and peak (120) load. The memory leak runs 4 times by
+switch and 2 times by deploying the `demo/leak` image. Bad release always
+deploys the `demo/bad-release` image. The `memory_leak` deploy runs are spread
+so that both parts together have 4 at each load.
+
+```bash
+.venv/bin/python -m ml.collect --part 1 --plan              # the runs and the time, no cluster
+make collect PART=1 LEAK_TAG=<sha> BAD_TAG=<sha> PYTHON=.venv/bin/python
+```
+
+- **A fault run** (~2 min): 10 s reset → inject → 45 s warm-up (discarded) →
+  13 windows, one every 5 s. Deploy runs use `helm upgrade --reuse-values` with
+  `deploy.by=collector`, start the warm-up once the rollout is done, and end with
+  `helm rollback` to the revision before.
+- **A rush run** (~5 min): `rush-short.js` logs its stage table at start. Hold
+  windows at or below the steady rate are labelled `normal`, and the peak hold
+  `overload`. Ramps and the first 20 s of each hold are discarded, because the
+  1m rates are still catching up then. `make load-rush-short` does **not**
+  record the run for the pre-scaler (commit 42).
+- **Rows** come from `guardian/features.py`, the same code the guardian uses.
+  The CSV columns are `machine, part, run_id, label, load, method, t_s, time`,
+  the 7 features, then `cpu_max, youngest_pod_age_s, pods`. Each `run_id` starts
+  with the machine name. The default file is `ml/data/<machine>-part<N>.csv`.
+- **Resume:** each run's rows are written when the run finishes. If the run
+  stops (Ctrl-C, or free memory below `--min-mem-mb`), it cleans up first:
+  faults off, release rolled back, load stopped. The same command then skips the
+  finished runs.
+- The guardian is put in **dry-run** at the start and stays in it.
+- Guide fallback: `ARGS="--runs-per-fault 8"` (~1 h 30 in total).
+
+Before collecting (guide):
+1. Stop Jenkins and Kibana. Keep Elasticsearch, Logstash and Filebeat running.
+2. Both laptops must be on the same commit, with the same images and tags.
+3. Do one run of each kind by hand and check the CSV.
+4. Watch that the laptop does not swap during a leak run.
+
+**Memory slope is now `[1m]`** (it was `[3m]`), in the guardian and the runner
+alike. A leak shows within a minute, but the slope is noisier, and a new pod's
+warm-up growth shows more sharply. The rule thresholds (commit 35) were tuned
+on `[3m]`. Check the leak rule (200 KB/s, 3 cycles, pods ≥ 5 min) against the
+first collected runs. The recorded test fixtures in `guardian/tests/fixtures`
+are still from `[3m]`.
