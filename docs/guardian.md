@@ -357,3 +357,35 @@ and fixed the leak-by-deploy runs that part 2 alone called `bad_release`.
 
 What to claim (guide): 0.97 ± 0.04 over 4 folds, from 41 runs on one machine,
 for the six classes injected on this setup, not faults in general.
+
+## CI gate (commit 48)
+
+The Jenkins stage **Train model** runs after Test and before Build images:
+
+```bash
+make train                     # MIN_ACCURACY=0.90 by default
+make train MIN_ACCURACY=0.99   # e.g. to see the gate fail
+```
+
+- **Where it runs:** in the test image (`app/Dockerfile`, target `test`), which
+  now has scikit-learn and the kubernetes client from `ml/requirements.txt`.
+  The test image also runs the `ml/tests` training tests in `make test`.
+- **The gate:** `ml/train.py --min-accuracy`. A cross-validated mean below the
+  target prints `gate: FAIL`, exits 2 and fails the build; no model is
+  written, and a stale one is removed.
+- **The model:** on a pass, `guardian/model.joblib` is written and archived
+  on the build. `make images` bakes it into the guardian image at
+  `/srv/guardian/model.joblib`. An image built without `make train` has no
+  model and warns; the guardian then uses its rules only (commit 49).
+- **The target, 0.90:** set from the first real result on the full data,
+  0.97 ± 0.04 (folds 0.91–1.00): just below the worst fold, so normal
+  fold-to-fold variation passes, while a real regression fails; the part-2-only
+  model (0.82) would have failed it. Training is seeded, so the same data and
+  code always score the same; the gate trips only when a change to the data,
+  the features or `ml/` makes the model worse.
+- **Deploys:** a change under `ml/` now counts as a guardian change in
+  `ci/changed.sh`, because new data or training code means a new model in
+  the guardian image.
+- **Version pin:** scikit-learn is pinned once, in
+  `guardian/requirements.txt` (`ml/requirements.txt` includes it), so the
+  image loads the model with the version that trained it.

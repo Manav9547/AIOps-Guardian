@@ -1,4 +1,5 @@
-# Training dependencies (commit 47). The guardian image needs the same
-# scikit-learn to load guardian/model.joblib (commits 48-49): a pickled model
-# loads reliably only with the version that saved it.
-scikit-learn==1.9.*
+# Training and collection dependencies (commit 47). The guardian's own come
+# first: the kubernetes client the collector uses, and the scikit-learn pin
+# (kept there, because the guardian image must load guardian/model.joblib with
+# the same version that trained it).
+-r ../guardian/requirements.txt

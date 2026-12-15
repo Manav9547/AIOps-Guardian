@@ -6,7 +6,8 @@
 #
 # Files changed between <base> (Jenkins: the last successful build's commit)
 # and HEAD decide:
-#   guardian  guardian/** or helm/guardian/** changed
+#   guardian  guardian/**, helm/guardian/** or ml/** changed (ml/ holds the
+#             data and code of the model baked into its image, commit 48)
 #   booking   anything else changed, except docs (docs/**, *.md), so a
 #             guardian-only commit never redeploys booking or moves its
 #             aiops/deployed-at stamp (which the bad-release rule reads)
@@ -33,7 +34,7 @@ guardian=false
 booking=false
 while IFS= read -r f; do
   case "$f" in
-    guardian/* | helm/guardian/*) guardian=true ;;
+    guardian/* | helm/guardian/* | ml/*) guardian=true ;;
     docs/* | *.md) ;;
     *) booking=true ;;
   esac

@@ -2,6 +2,11 @@
 # client, and helm for `helm rollback booking` (actions.py). kubectl is there
 # for debugging from the pod. Build from the repo root:
 #   docker build -f guardian/Dockerfile -t aiops-guardian:dev .
+#
+# Commit 48: the trained model is baked in. `make train` (the Jenkins "Train
+# model" stage, before "Build images") writes guardian/model.joblib, and
+# `COPY guardian/` below takes it to /srv/guardian/model.joblib. An image built
+# without `make train` has no model, and the guardian uses its rules only.
 
 # --- tools: helm and kubectl, pinned and checksum-verified (same versions as the
 # ansible minikube role) -----------------------------------------------------------

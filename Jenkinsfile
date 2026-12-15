@@ -6,11 +6,13 @@
 // smoke test checks the deployed app (commit 32). The guardian is built too and
 // deployed as its own release; a commit that only changes the guardian deploys
 // only the guardian (commit 39, ci/changed.sh). A commit whose image the
-// guardian rolled back is refused before it is built again (commit 41).
+// guardian rolled back is refused before it is built again (commit 41). The
+// guardian's classifier is trained on every build and gated on its
+// cross-validated accuracy, and the model is baked into the guardian image
+// (commit 48).
 //
 // Every stage calls a make target, so any stage can be run by hand when
-// debugging. Later commits add the remaining stages of the guide's pipeline:
-//   Train model (48)
+// debugging.
 //
 // Needs (docs/setup-jenkins.md):
 //   section 10: Jenkins credential id `vault-approle` (Vault AppRole role_id + secret_id;
@@ -76,6 +78,21 @@ pipeline {
         stage('Test') {
             steps {
                 sh 'make test'
+            }
+        }
+
+        stage('Train model') {
+            steps {
+                // Commit 48: random forest on ml/data, 4-fold cross-validation by
+                // run (ml/train.py). Fails the build if the mean accuracy is below
+                // MIN_ACCURACY (Makefile); otherwise writes guardian/model.joblib,
+                // which "Build images" bakes into the guardian image.
+                sh 'make train'
+            }
+            post {
+                success {
+                    archiveArtifacts artifacts: 'guardian/model.joblib', fingerprint: true
+                }
             }
         }
 
