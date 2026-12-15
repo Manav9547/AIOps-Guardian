@@ -66,6 +66,11 @@ FAULTS = {  # label -> how it is caused
     "slow_dependency": "slow_db",
     "bad_release": None,  # only by deploying the demo/bad-release image
 }
+LOAD_SLACK_S = 300.0  # k6 outlives a slow reset/inject; stop_load() ends it at the end of the run
+# helm --wait timeout. 5m was too short on a slow VM: at peak load the HPA is at 6
+# pods, and rolling all 6 (Vault Agent init first) took longer.
+HELM_TIMEOUT, HELM_TIMEOUT_S = "10m", 600.0
+DEPLOY_BUDGET_S = HELM_TIMEOUT_S + 60  # how much longer k6 runs in a deploy run
 COLUMNS = ["machine", "part", "run_id", "label", "load", "method", "t_s", "time", *FEATURES,
            "cpu_max", "youngest_pod_age_s", "pods"]
 
@@ -242,8 +247,12 @@ class Runner:
         builder = FeatureBuilder()
         rows: list[dict] = []
         start = ops.now()
-        # The load runs through the reset too; a deploy can add a few minutes.
-        load = ops.start_load(self.rps[spec.load], t.fault_run_s + (600 if spec.method == "deploy" else 15))
+        # The load runs through the reset too. Its duration is only an upper bound:
+        # stop_load() ends it when the run ends. On a slow VM the reset and the fault
+        # switch alone took 76 s (kubectl exec into 6 pods), so a tight duration
+        # ended k6 mid-run and the last windows were labelled with a dying load.
+        load = ops.start_load(self.rps[spec.load], t.fault_run_s + LOAD_SLACK_S
+                              + (DEPLOY_BUDGET_S if spec.method == "deploy" else 0))
         prev_revision = None
         try:
             ops.reset()
@@ -354,14 +363,22 @@ class LiveOps:
     def deploy(self, tag: str) -> int:
         hist = json.loads(self._run(["helm", "history", "booking", "-n", "booking", "--max", "20", "-o", "json"]))
         current = max(r["revision"] for r in hist if r["status"] == "deployed")
-        self._run(["helm", "upgrade", "booking", str(REPO / "helm" / "booking"), "-n", "booking", "--reuse-values",
-                   "--set-string", f"image.tag={tag}", "--set-string", f"deploy.at={int(time.time())}",
-                   "--set-string", "deploy.by=collector", "--wait", "--timeout", "5m"], timeout=360)
+        try:
+            self._run(["helm", "upgrade", "booking", str(REPO / "helm" / "booking"), "-n", "booking",
+                       "--reuse-values", "--set-string", f"image.tag={tag}",
+                       "--set-string", f"deploy.at={int(time.time())}", "--set-string", "deploy.by=collector",
+                       "--wait", "--timeout", HELM_TIMEOUT], timeout=HELM_TIMEOUT_S + 60)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            # A failed or timed-out upgrade can still have replaced the pods: never
+            # leave the demo image deployed (run_fault's cleanup has no revision yet).
+            self.log(f"    helm upgrade to {tag} failed: rolling back to revision {current}")
+            self.rollback(current)
+            raise
         return current
 
     def rollback(self, revision: int) -> None:
-        self._run(["helm", "rollback", "booking", str(revision), "-n", "booking", "--wait", "--timeout", "5m"],
-                  timeout=360)
+        self._run(["helm", "rollback", "booking", str(revision), "-n", "booking", "--wait",
+                   "--timeout", HELM_TIMEOUT], timeout=HELM_TIMEOUT_S + 60)
 
     def sample(self) -> Any:
         return self.collector.sample()

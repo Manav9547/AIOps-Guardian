@@ -127,6 +127,7 @@ class FakeOps:
 
     def start_load(self, rps, seconds):
         self.calls.append(("load", rps))
+        self.load_until = self.t + seconds
         return "k6"
 
     def start_rush(self, steady, peak):
@@ -162,6 +163,24 @@ def test_fault_run_timing_and_13_rows(tmp_path):
                          ("fault", "cpu_hog", False), ("stop", "k6")]
     assert ops.samples == 9 + 13  # sampled through the warm-up too
     assert ops.t - T0 == pytest.approx(10 + 45 + 12 * 5)  # last window at 45 + 60 s
+
+
+@pytest.mark.parametrize("method", ["switch", "deploy"])
+def test_the_load_outlasts_a_slow_reset(tmp_path, method):
+    # Seen on a slow VM: the reset and the fault switch took 76 s, k6 (started
+    # with the run) stopped 61 s after the fault, and later windows had no load.
+    ops = FakeOps()
+    reset = ops.reset
+
+    def slow_reset():
+        reset()
+        ops.t += 76
+
+    ops.reset = slow_reset
+    r, _ = runner(tmp_path, ops=ops)
+    label = "cpu_hog" if method == "switch" else "bad_release"
+    r.run_fault(RunSpec("x", label, "peak", method))
+    assert ops.load_until >= ops.t  # still running at the last window; stop_load() ends it
 
 
 def test_slow_dependency_uses_the_slow_db_switch(tmp_path):
@@ -238,3 +257,26 @@ def test_resume_skips_finished_runs(tmp_path):
 
 def test_timing_matches_the_guide():
     assert Timing().fault_run_s == 10 + 45 + 65
+
+
+def test_a_failed_upgrade_rolls_back_before_raising(tmp_path):
+    # Seen at peak load: `helm upgrade --wait` timed out, the demo image stayed
+    # deployed, and run_fault's cleanup had no revision to roll back to.
+    from ml.collect import LiveOps
+
+    ops = LiveOps.__new__(LiveOps)
+    ops.log = lambda m: None
+    calls = []
+
+    def fake_run(argv, timeout=120):
+        calls.append(argv[:4])
+        if argv[:2] == ["helm", "history"]:
+            return '[{"revision": 44, "status": "superseded"}, {"revision": 45, "status": "deployed"}]'
+        if argv[:2] == ["helm", "upgrade"]:
+            raise RuntimeError("Error: UPGRADE FAILED: context deadline exceeded")
+        return ""
+
+    ops._run = fake_run
+    with pytest.raises(RuntimeError, match="deadline"):
+        ops.deploy("leak1")
+    assert calls[-1] == ["helm", "rollback", "booking", "45"]  # back to the release before
