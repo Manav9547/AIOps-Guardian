@@ -1,6 +1,8 @@
 # Commit 31: import the Kibana dashboard "Booking API activity" from
 # elk/kibana/dashboard.ndjson (requests per endpoint, error rate, p95 latency,
-# live log stream). Every object has a fixed id, so an import overwrites.
+# live log stream), and since commit 50 the dashboard "Guardian decisions"
+# (diagnosis over time, confidence, ML or rules, actions) from the same file.
+# Every object has a fixed id, so an import overwrites.
 #
 # Imports only when an object is missing in Kibana or differs from the file,
 # so running the role again changes nothing. To change the dashboard: edit it

@@ -194,6 +194,33 @@ the API's access-log lines (`event : "request"`). The log stream shows
 everything, including Postgres and `vault-agent-init` lines (tagged
 `not_json`).
 
+### Dashboard "Guardian decisions" (commit 50)
+
+<http://localhost:5601/app/dashboards#/view/aiops-guardian-decisions>
+
+The guardian's decision log (`docs/guardian.md`, *Decision log*): what it
+diagnosed, how sure it was, whether the classifier or the rules decided, and
+what it did about it.
+
+| Panel | Shows | Built from |
+|---|---|---|
+| Guardian diagnosis over time | decision-log lines per time bucket, stacked by diagnosis: a fault shows as a coloured band from its first `decision` to the return to `normal` | `diagnosis.keyword` |
+| Diagnosis confidence | average confidence per time bucket, one line per source, with the classifier's 0.6 threshold as a dashed line | `average(confidence)`, split on `source.keyword` |
+| Diagnosis source: ML or rules | share of the lines decided by the classifier (`ml`) or by the rules (`rules`); the rules take over when there is no model, a feature is missing or confidence is below 0.6 (commit 49) | `source.keyword`, 100 % stacked |
+| Guardian actions | every action, or would-be action in dry-run, newest first: diagnosis, source, confidence, action, result, dry-run, message | saved search `event : "action"` |
+
+The three charts count the lines with `event` `decision` (the diagnosis
+changed), `heartbeat` (every 60 s while it stays the same), `action` and
+`skipped`. It opens on the last hour and refreshes every 10 s.
+
+Reading the confidence panel (commit 49, `guardian/classifier.py`): the `ml`
+line never drops below 0.6, because below it the rules decide. A model answer
+that was not used shows as a `rules` line, and its reason (`model unsure: …`
+or `model overruled: …`) is in the decision line's `reason`. The rules always
+report 1.0, or 0.5 when a feature is missing. Without a model
+(`GUARDIAN_ML=off`, or an image built without `make train`) every line is
+`rules`.
+
 **Imported automatically.** The `elk` role imports `elk/kibana/dashboard.ndjson`
 right after creating the data view (`ansible/roles/elk/tasks/dashboards.yml`).
 It compares each object in the file with Kibana and imports only when one is
@@ -217,7 +244,12 @@ curl -s -X POST localhost:5601/api/saved_objects/_export -H 'kbn-xsrf: true' \
     {"type":"lens","id":"aiops-requests-per-endpoint"},
     {"type":"lens","id":"aiops-error-rate"},
     {"type":"lens","id":"aiops-latency"},
-    {"type":"search","id":"aiops-live-logs"}],
+    {"type":"search","id":"aiops-live-logs"},
+    {"type":"lens","id":"aiops-guardian-diagnosis"},
+    {"type":"lens","id":"aiops-guardian-confidence"},
+    {"type":"lens","id":"aiops-guardian-source"},
+    {"type":"search","id":"aiops-guardian-actions"},
+    {"type":"dashboard","id":"aiops-guardian-decisions"}],
     "includeReferencesDeep":false,"excludeExportDetails":true}' \
 | python3 -c 'import sys,json
 for l in sys.stdin:
