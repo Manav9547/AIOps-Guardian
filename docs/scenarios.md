@@ -27,12 +27,14 @@ Baseline B (Checkpoint 4): 8.2 req/s, p95 5 ms, CPU 0.012 cores per pod.
 | 2 | Leak under load | `memory_leak` on in every pod, 13 req/s (1.6 × B) | `memory_leak`, **not** overload | rolling restart (deploy > 10 min old) | ✅ 110 s after the fault; never called overload |
 | 3 | CPU hog | `cpu_hog` on in **one** pod, 8 req/s | `cpu_hog` | rolling restart (deploy > 10 min old) | ✅ 40 s after the fault |
 | 4 | Overload | `make load-rush` (peak 120 req/s) | `overload` | raise the HPA floor; shrink search slots if the HPA is at max | ✅ at ~107 req/s; floor 2 → 4 |
-| 5 | Bad release | deploy the `demo/bad-release` image | `bad_release` within ~1 min | **rollback** to the last good image, block the tag | ⏳ to run on B's machine (see below) |
-| 6 | Leaky release | deploy the `demo/leak` image | `memory_leak` once the new pods are 5 min old (~5.5 min) | **rollback** (deploy < 10 min old), block the tag | ⏳ to run on B's machine (see below) |
+| 5 | Bad release | deploy the `demo/bad-release` image | `bad_release` within ~1 min | **rollback** to the last good image, block the tag | ✅ 43 s after the deploy finished; rollback 38 → 37, tag blocked |
+| 6 | Leaky release | deploy the `demo/leak` image | `memory_leak` once the new pods are 5 min old (~5.5 min) | **rollback** (deploy < 10 min old), block the tag | ✅ 403 s after the deploy; rollback 40 → 39, tag blocked |
 
 Scenarios 1–4 were measured on 14–15 Dec on Minikube 1.34 / Kubernetes 1.31
 (Docker driver, 3 CPUs, 3 GB), with the guardian at `main` 51bd325 (1–3) and
-9f564f0 (4, with commit 42's pre-scaling on).
+9f564f0 (4, with commit 42's pre-scaling on). Scenarios 5 and 6 were measured
+on 15 Dec on B's VM (8 GB, 15 vCPUs; Minikube 4 GB), guardian image 9f564f0,
+with `python3 demo/run_scenarios.py ... bad_release leaky_release`.
 
 ## 1. Slow DB
 
@@ -65,6 +67,16 @@ stayed at ~0.02 cores.
 busiest pod's CPU (`cpu_max`). The average over all pods stays below the guide's
 0.8 cores (commit 35).
 
+**Restart loop, fixed in this PR.** On B's VM a rollout takes longer than the
+90 s cooldown (each pod ~40 s, Vault Agent init first). The restart used to
+return as soon as it patched the Deployment, so after the cooldown the guardian
+still saw the hogged pod and restarted again: 3 restarts in 3.5 min, each new
+rollout starting before the old one had replaced that pod. Now `restart` waits
+for the rollout like `kubectl rollout status` (up to `GUARDIAN_HELM_TIMEOUT`,
+3 min; a timeout is reported as a failed action), and the loop starts the
+cooldown when an action ends, not when its cycle began. With the fix: one
+restart, done in 173 s, then `normal`.
+
 ## 4. Overload
 
 `make load-rush`: a compressed day, peaking at about 120 req/s, run while
@@ -89,47 +101,81 @@ shows the changes. More pods mean less CPU per pod. A threshold of 0.10, or
 also counting `rps > 3 × B` as overload, would hold the label steady. B
 measured 0.25 cores at the peak with fewer pods.
 
-## 5. Bad release (to run)
+## 5. Bad release
 
-Expected sequence, with commits 38, 40 and 41:
+Image `dec6b3742916`, built from `demo/bad-release`. Times are UTC, from the
+guardian's decision log.
 
-1. `make deploy-booking TAG=<bad sha> DEPLOY_BY=jenkins`. `POST /book` answers
-   500, which is ~10 % of the k6 mix.
-2. Within ~1 min: error rate > 5 % and deploy < 600 s, so the diagnosis is
-   `bad_release` and the guardian runs `helm rollback booking` to the newest
-   earlier revision with a different image. It re-applies the floor, adds the
-   bad tag to `booking/blocked-versions`, and starts a 10-minute lockout.
-3. The deploy stamp is back to the old one, so the rule cannot fire again.
-4. Re-running the pipeline on that commit stops at `make check-blocked`
-   (commit 41).
+```
+06:29:51  deploy dec6b3742916 (DEPLOY_BY=jenkins), k6 at 8 req/s
+06:32:29  deploy finished (rolling update, 2 pods)
+06:33:12  decision  bad_release   error rate 9.1 %, 199 s after a deploy, p95 53 ms
+06:35:45  action    rollback (ok): revision 38 (dec6b3742916) -> 37 (9f564f03832f);
+                    floor already 2; blocked dec6b3742916 in booking/blocked-versions
+06:35:46  decision  normal        since_deploy_s 3600 (the old stamp is back)
+```
 
-**Seen in the attempt on this VM.** During the rolling update to the bad image,
-p95 briefly reached 309 ms while the new pod started. The guardian diagnosed
-`slow_dependency` and turned cache mode on before any error appeared. The
-90 s cooldown then delays the rollback. A rollout can look like a slow
+The diagnosis came 43 s after the rollout finished. `helm rollback --wait`
+took 153 s. Afterwards the image was 9f564f03832f, the HPA floor 2, and
+`blocked-versions` listed the tag with `"diagnosis": "bad_release"`. With the
+old deploy stamp back, the rule could not fire again, and it did not.
+
+In this run the rolling update did **not** trigger `slow_dependency` first
+(see the earlier attempt below): p95 stayed at ~50 ms, so the first decision
+was `bad_release`.
+
+**Seen in the earlier attempt on A's VM.** During the rolling update to the bad
+image, p95 briefly reached 309 ms while the new pod started. The guardian
+diagnosed `slow_dependency` and turned cache mode on before any error appeared.
+The 90 s cooldown then delays the rollback. A rollout can look like a slow
 dependency for a few seconds. Fix in the rules: skip `slow_dependency` while
 `youngest_pod_age_s` < 60 s, or while a rollout is in progress.
 
-## 6. Leaky release (to run)
+## 6. Leaky release
 
-Expected: `make deploy-booking TAG=<leak sha> DEPLOY_BY=jenkins`. The new pods
-leak ~400 KB/s each from startup. The leak rule ignores pods younger than
-5 min (normal warm-up growth), so it fires at ~5.5 min, while the deploy is
-still < 10 min old. The action is a **rollback** (not a restart), and the tag
-is blocked. Run it more than 10 minutes after any other rollback:
-`run_scenarios.py` waits out the guardian's lockout by itself.
+Image `b63c8e6f616a`, built from `demo/leak`. The run first waited out the 10 min
+lockout from scenario 5's rollback.
 
-## Why 5 and 6 are not measured yet
+```
+06:47:51  deploy b63c8e6f616a (DEPLOY_BY=jenkins), k6 at 8 req/s
+06:49:47  heartbeat normal  mem_slope 404 KB/s, since_deploy_s 113   (pods < 5 min old: ignored)
+06:50:14  deploy finished
+06:52:46  heartbeat normal  mem_slope 463 KB/s, since_deploy_s 293
+06:53:46  heartbeat normal  mem_slope 417 KB/s, since_deploy_s 353
+06:54:36  decision  memory_leak   memory +423 KB/s for 3 cycles, since_deploy_s 403
+06:57:06  action    rollback (ok): revision 40 (b63c8e6f616a) -> 39 (9f564f03832f);
+                    floor already 2; blocked b63c8e6f616a in booking/blocked-versions
+06:57:07  decision  normal        since_deploy_s 3600
+```
 
-The VM used for scenarios 1–4 (5.4 GB, 3 CPUs for Minikube) could not run the
-release scenarios:
+The leak shows in the memory slope from the first minute, but the rule waits
+until every pod is 5 min old, so `memory_leak` fired at 403 s, inside the
+600 s window: a **rollback**, not a restart. That leaves ~3 min of margin. A
+slower rollout (more pods, a busy node) eats into it, so keep the floor at 2 for
+this scenario. After the rollback the slope stayed high for ~2 min (the old pods
+terminating, and the 3 min window), but no second action followed: the
+deploy stamp was old again and the new pods were in their warm-up.
 
-- The VM rebooted twice during the leaky release, and once more while idle
-  afterwards.
-- On the last attempt, Vault's readiness checks timed out and `helm upgrade`
-  failed with `etcdserver: request timed out`. The host CPU was saturated
-  (Minikube at 265 % of its 3 CPUs, the desktop at over 100 %).
+## Running 5 and 6
 
-These are limits of the machine, not guardian failures. Scenarios 5 and 6
-should run on the second laptop with the same command. Add their decision-log
-lines here.
+A's VM (5.4 GB, 3 CPUs for Minikube) could not run the release scenarios: it
+rebooted twice during the leaky release, and on the last attempt Vault's
+readiness checks and `helm upgrade` timed out (`etcdserver: request timed
+out`).
+
+B's VM ran them, but Minikube already uses about 4 cores at idle there (control
+plane, Prometheus, Vault exec probes), and on its default 4-CPU limit the node
+went `NotReady` under extra load. For these runs the limit was raised live,
+then put back:
+
+```bash
+docker update --cpus 6 minikube     # before
+docker update --cpus 4 minikube     # after
+```
+
+The same applies to the CPU hog (scenario 3), whose child process spins a
+whole core.
+
+The release scenarios leave their tags in `booking/blocked-versions`. To
+repeat them, unblock first:
+`kubectl -n guardian exec deploy/guardian -c guardian -- python -m guardian.actions unblock <tag> --apply`.
