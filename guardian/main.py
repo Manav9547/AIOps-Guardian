@@ -183,9 +183,13 @@ class Guardian:
 
         self.last_skip = None
         result = self.actions.apply(d.label, dry_run=ctl.dry_run, since_deploy_s=since_deploy)
-        self.cooldown_until = now + self.cfg.cooldown_s
+        # From when the action is done, not when the cycle began: a rollback or a
+        # restart waits for its rollout (up to 3 min), which would otherwise eat
+        # the whole cooldown (commit 43).
+        done = self.monotonic()
+        self.cooldown_until = done + self.cfg.cooldown_s
         if result.rolled_back:
-            self.lockout_until = now + self.cfg.lockout_s
+            self.lockout_until = done + self.cfg.lockout_s
         self._log_action(d, f, result)
         return result
 

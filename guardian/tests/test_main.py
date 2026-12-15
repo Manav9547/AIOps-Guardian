@@ -128,6 +128,30 @@ def test_one_action_then_a_90_second_cooldown():
     assert all(a["cooldown_s"] == 90 for a in actions)
 
 
+class SlowActions(FakeActions):
+    """An action that takes `took` s, like a restart waiting for its rollout."""
+
+    def __init__(self, clock_ref, took):
+        super().__init__()
+        self.clock_ref, self.took = clock_ref, took
+
+    def apply(self, label, **kw):
+        r = super().apply(label, **kw)
+        self.clock_ref().t += self.took
+        return r
+
+
+def test_the_cooldown_starts_when_a_slow_action_is_done():
+    # commit 43: a 120 s restart used to use up the 90 s cooldown while it ran,
+    # so the next cycle restarted again.
+    g = make(Script("cpu_hog"))
+    g.actions = SlowActions(lambda: g.clock, took=120)
+    run(g, 80)  # one cycle at t=0 that ends at t=120, then t=130 .. 200
+    assert len(g.actions.calls) == 1
+    run(g, 20)  # t=210: 90 s after the restart finished
+    assert len(g.actions.calls) == 2
+
+
 def test_a_failed_action_also_starts_the_cooldown():
     g = make(Script("slow_dependency"), actions=FakeActions(ok=False))
     run(g, 80)

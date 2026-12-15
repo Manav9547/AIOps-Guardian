@@ -75,7 +75,8 @@ class Config:
     min_search_slots: int = 2  # shrinking halves the slots, never below this
     rollback_window_s: float = 600.0  # leak / CPU hog this soon after a deploy: roll back
     helm: str = "helm"
-    helm_timeout: str = "3m"
+    helm_timeout: str = "3m"  # also the restart's wait for the rollout
+    rollout_poll_s: float = 5.0
     blocked_configmap: str = "blocked-versions"  # in `namespace` (commit 40)
 
     @classmethod
@@ -207,6 +208,23 @@ def _duration_s(value: str) -> float:
     return float(value)
 
 
+def _rollout_status(d: Any) -> str | None:
+    """None once a Deployment's rollout is done, the way `kubectl rollout status`
+    decides it; otherwise what it is waiting for."""
+    want = d.spec.replicas if d.spec.replicas is not None else 1
+    s = d.status
+    if (s.observed_generation or 0) < (d.metadata.generation or 0):
+        return "waiting for the controller to see the restart"
+    updated, total, available = s.updated_replicas or 0, s.replicas or 0, s.available_replicas or 0
+    if updated < want:
+        return f"{updated} of {want} pods updated"
+    if total > updated:
+        return f"{total - updated} old pods still terminating"
+    if available < updated:
+        return f"{available} of {updated} updated pods available"
+    return None
+
+
 class Actions:
     def __init__(
         self,
@@ -218,8 +236,10 @@ class Actions:
         targets: Callable[[], dict[str, str]] | None = None,
         run: Callable[[Sequence[str], float], tuple[int, str, str]] = _run,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.cfg = cfg or Config.from_env()
+        self.sleep = sleep
         self._clients = (core, apps, autoscaling) if core is not None else None
         self.admin = admin or Admin(lambda: _read_token(self.cfg.secrets_dir), self.cfg.admin_timeout_s)
         self._targets = targets
@@ -367,14 +387,32 @@ class Actions:
         return r
 
     def restart(self, *, dry_run: bool, label: str = "manual") -> Result:
-        """Rolling restart (what `kubectl rollout restart` does). It does not touch
-        aiops/deployed-at: a restart is not a deploy."""
-        if not dry_run:
-            now = datetime.fromtimestamp(self.clock(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            body = {"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: now}}}}}
-            self._k()[1].patch_namespaced_deployment(self.cfg.deployment, self.cfg.namespace, body)
-        verb = "would restart" if dry_run else "restarted"
-        return Result(label, "restart", dry_run, True, f"{verb} deployment/{self.cfg.deployment} (rolling)")
+        """Rolling restart (what `kubectl rollout restart` does), then wait for it
+        like `kubectl rollout status`, up to helm_timeout. It does not touch
+        aiops/deployed-at: a restart is not a deploy.
+
+        The wait matters (commit 43): on a busy node one pod takes ~40 s to come
+        up (Vault init), so a rollout outlasts the 90 s cooldown. Without it the
+        loop saw the faulty pod still running and restarted again, and again;
+        each restart began a new rollout before the old one replaced that pod."""
+        name = f"deployment/{self.cfg.deployment}"
+        if dry_run:
+            return Result(label, "restart", True, True, f"would restart {name} (rolling)")
+        now = datetime.fromtimestamp(self.clock(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body = {"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: now}}}}}
+        apps = self._k()[1]
+        apps.patch_namespaced_deployment(self.cfg.deployment, self.cfg.namespace, body)
+        timeout = _duration_s(self.cfg.helm_timeout)
+        start = self.clock()
+        while True:
+            status = _rollout_status(apps.read_namespaced_deployment(self.cfg.deployment, self.cfg.namespace))
+            waited = self.clock() - start
+            if status is None:
+                return Result(label, "restart", False, True, f"restarted {name} (rolling, done in {waited:.0f} s)")
+            if waited >= timeout:
+                return Result(label, "restart", False, False,
+                              f"restarted {name} but the rollout is not done after {waited:.0f} s: {status}")
+            self.sleep(self.cfg.rollout_poll_s)
 
     def rollback(self, *, dry_run: bool, label: str = "manual") -> Result:
         cur, cur_tag, target, tag = self.rollback_target()
