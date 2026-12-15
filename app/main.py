@@ -87,6 +87,9 @@ async def search(origin: str | None = None, destination: str | None = None):
 @app.post("/book", status_code=201)
 async def book(req: BookingRequest):
     """Reserve seats and take payment in one transaction: 404 unknown train, 409 sold out."""
+    # DEMO BAD RELEASE (branch demo/bad-release, commit 43): a "refactor" of the
+    # payment step that breaks every booking with a 500. Never merge into main.
+    raise RuntimeError("demo/bad-release: payment provider client not configured")
     try:
         return await db.book(req.train_id, req.passenger, req.seats)
     except db.TrainNotFound:
