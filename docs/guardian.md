@@ -324,16 +324,36 @@ uv pip install --python .venv/bin/python -r ml/requirements.txt   # scikit-learn
   (`*.joblib` is gitignored); CI builds it with `make train` (commit 48), and
   commit 48 gates on `cv["mean"]`.
 
-First result, **part 2 only** (27 runs, 426 windows, one machine):
+### Result
 
-| | |
-|---|---|
-| Folds | 1.00, 0.87, 0.70, 0.71 |
-| Accuracy | **0.82 ± 0.12** |
-| By load | low 1.00, steady 0.96, rush 0.84, **peak 0.50** |
+`ml/data/training.csv` (commit 46): 41 runs, 652 windows, one machine; 9 runs
+per fault (3 at each load level) and 5 rush runs. Part 1 was cut to 14 of its
+27 runs (`ml/DATA.md`); that is still above the guide's fallback of 8 runs per
+fault.
 
-Where it goes wrong: at 120 req/s, slow dependency, leak and overload windows
-are called `cpu_hog`, because every class has high CPU at peak. One
-leak-by-deploy run is called `bad_release`: part 2 has only 2 such runs, so
-in most folds the model has seen at most one. Retrain on both parts before
-setting commit 48's gate threshold.
+| | Both parts (41 runs) | Part 2 only (27 runs) |
+|---|---|---|
+| Folds | 0.91, 1.00, 0.97, 0.99 | 1.00, 0.87, 0.70, 0.71 |
+| Accuracy | **0.97 ± 0.04** | 0.82 ± 0.12 |
+| By load | low 0.99, steady 1.00, rush 0.99, **peak 0.88** | low 1.00, steady 0.96, rush 0.84, peak 0.50 |
+
+Confusion matrix (rows: true label, columns: predicted), cross-validated:
+
+| | normal | overload | cpu_hog | memory_leak | slow_dep. | bad_release |
+|---|---|---|---|---|---|---|
+| **normal** | 100 | 0 | 0 | 0 | 0 | 0 |
+| **overload** | 0 | 88 | 1 | 1 | 0 | 0 |
+| **cpu_hog** | 0 | 0 | 110 | 0 | 1 | 0 |
+| **memory_leak** | 0 | 11 | 6 | 100 | 0 | 0 |
+| **slow_dependency** | 0 | 0 | 0 | 0 | 117 | 0 |
+| **bad_release** | 1 | 0 | 0 | 0 | 0 | 116 |
+
+Where it goes wrong: a **memory leak at peak load**. 17 of the 20 wrong
+windows are in two of the three peak-load leak runs: `p2-16` entirely (13
+windows, called overload or cpu_hog) and 4 windows of `p1-10`. At 120 req/s
+the extra CPU and memory churn of the traffic hide the leak's slope. The rest
+are single windows. Part 1 roughly doubled the accuracy at peak (0.50 → 0.88)
+and fixed the leak-by-deploy runs that part 2 alone called `bad_release`.
+
+What to claim (guide): 0.97 ± 0.04 over 4 folds, from 41 runs on one machine,
+for the six classes injected on this setup, not faults in general.
