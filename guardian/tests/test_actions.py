@@ -39,9 +39,20 @@ class FakeKube:
         self.patches.append(("hpa", body))
         self.hpa.spec.min_replicas = body["spec"]["minReplicas"]
 
-    # AppsV1Api
+    # AppsV1Api. A patch starts a rollout: generation + 1; each read then
+    # returns the next (updated, total, available) of `rollout`, the last repeating.
+    rollout = [(2, 2, 2)]
+    generation = 1
+
     def patch_namespaced_deployment(self, name, ns, body):
         self.patches.append(("deployment", body))
+        self.generation += 1
+
+    def read_namespaced_deployment(self, name, ns):
+        updated, total, available = self.rollout.pop(0) if len(self.rollout) > 1 else self.rollout[0]
+        return NS(spec=NS(replicas=2), metadata=NS(generation=self.generation),
+                  status=NS(observed_generation=self.generation, updated_replicas=updated,
+                            replicas=total, available_replicas=available))
 
     # CoreV1Api: ConfigMaps (blocked-versions, commit 40), like the API server:
     # patch on a missing one is a 404, a null value deletes the key.
@@ -217,6 +228,66 @@ def test_leak_or_hog_long_after_a_deploy_restarts(label, since):
         ("deployment", {"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: "2025-12-06T05:46:40Z"}}}}})
     ]
     assert helm.rollbacks() == []
+
+
+class Ticker:
+    """Fake clock + sleep: sleeping moves the clock."""
+
+    def __init__(self):
+        self.t, self.sleeps = NOW, []
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.t += s
+
+
+def test_restart_waits_for_the_rollout_to_finish():
+    # commit 43: without the wait the loop restarted again before the faulty pod was gone
+    kube = FakeKube()
+    kube.rollout = [(0, 2, 2), (1, 3, 2), (2, 3, 1), (2, 2, 2)]  # surge, old pod terminating, done
+    t = Ticker()
+    a = Actions(Config(), core=kube, apps=kube, autoscaling=kube, admin=FakeAdmin(), run=FakeHelm([]),
+                clock=t, sleep=t.sleep)
+    r = a.restart(dry_run=False)
+    assert r.ok and "done in 15 s" in r.detail and t.sleeps == [5.0, 5.0, 5.0]
+
+
+def test_restart_whose_rollout_never_finishes_fails_after_the_helm_timeout():
+    kube = FakeKube()
+    kube.rollout = [(1, 3, 2)]
+    t = Ticker()
+    a = Actions(Config(helm_timeout="30s"), core=kube, apps=kube, autoscaling=kube, admin=FakeAdmin(),
+                run=FakeHelm([]), clock=t, sleep=t.sleep)
+    r = a.restart(dry_run=False)
+    assert not r.ok and not r.rolled_back
+    assert "not done after 30 s" in r.detail and "1 of 2 pods updated" in r.detail
+
+
+def test_restart_waits_for_the_controller_to_see_it():
+    kube = FakeKube()
+    seen = []
+
+    def read(name, ns):
+        d = FakeKube.read_namespaced_deployment(kube, name, ns)
+        if not seen:  # first read: the controller has not observed the new generation yet
+            d.status.observed_generation -= 1
+        seen.append(1)
+        return d
+
+    kube.read_namespaced_deployment = read
+    t = Ticker()
+    a = Actions(Config(), core=kube, apps=kube, autoscaling=kube, admin=FakeAdmin(), run=FakeHelm([]),
+                clock=t, sleep=t.sleep)
+    assert a.restart(dry_run=False).ok and len(seen) == 2
+
+
+def test_dry_run_restart_neither_patches_nor_waits():
+    a, kube, _, _ = make()
+    r = a.restart(dry_run=True)
+    assert r.ok and r.dry_run and kube.patches == [] and "would restart" in r.detail
 
 
 def test_slow_dependency_turns_cache_on_in_every_pod():
