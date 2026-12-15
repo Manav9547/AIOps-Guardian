@@ -389,3 +389,57 @@ make train MIN_ACCURACY=0.99   # e.g. to see the gate fail
 - **Version pin:** scikit-learn is pinned once, in
   `guardian/requirements.txt` (`ml/requirements.txt` includes it), so the
   image loads the model with the version that trained it.
+
+## ML diagnosis (commit 49)
+
+`guardian/classifier.py` puts the model in front of the rules. Every cycle the
+rules run (so the leak rule's 3-cycle streak stays current), and the model's
+answer is used only when all of these hold; otherwise the rules decide:
+
+| Check | Otherwise |
+|---|---|
+| a model is loaded (`/srv/guardian/model.joblib`, features match `FEATURES`) | rules only, one warning at start |
+| no feature is `None` | `model skipped, missing …` |
+| best class probability ≥ 0.6 | `model unsure: <label> <p> < 0.60` |
+| `cpu_hog`: busiest pod > 0.4 cores, and above 1.5 × base rps also p95 > 0.25 s | `model overruled: …` |
+| `bad_release`: error rate > 2 % | `model overruled: …` |
+
+The two evidence checks use the rules' own thresholds and cover where the model
+is weak (commit 47): at high load every class has high CPU and the model calls
+other faults `cpu_hog`; a leak right after a deploy can look like a bad
+release. A hog under load shows in latency (part 2: p95 ≥ 0.64 s at peak),
+plain overload does not (rush: ≤ 0.23 s), so overload in the rush keeps its
+floor raise instead of getting a restart.
+
+Cross-validated on `training.csv` (41 runs; 4-fold by run, a fresh rule state
+per run), share of windows that get the right action:
+
+| Load | Rules only | Model + rules |
+|---|---|---|
+| low | 0.86 | **0.99** |
+| steady | 0.87 | **1.00** |
+| peak | 0.57 | **0.81** |
+| rush | 0.96 | **0.99** |
+
+- **The latency check** matters in the rush: on part 2 alone the model called
+  a third of the overload windows `cpu_hog` with confidence ≥ 0.6, and the
+  rush score was 0.86 without the check, 1.00 with it.
+- **What the 0.6 threshold costs:** at peak the model alone is right on 0.88 of
+  the windows. All the peak windows lost on the way are ones where the model was
+  right but unsure (0.30–0.54) and the rules were wrong (a CPU hog at peak looks
+  like overload to them). None comes from the evidence checks. Lowering
+  `GUARDIAN_ML_MIN_CONFIDENCE` would win them back, at the price of trusting
+  the model where it has the least data.
+
+A slow dependency at peak load that the model has never seen ends up as
+`slow_dependency` in every window (the model is unsure, the rules decide), so
+the cache goes on (`test_a_real_model_on_unseen_slow_dependency_at_peak_still_gets_the_cache`).
+
+**Decision log.** Every `decision`, `heartbeat`, `skipped` and `action` line
+has `diagnosis`, `confidence` (0–1), `source` (`"ml"` or `"rules"`) and
+`reason`; when the rules decided over the model, the reason says why. The
+`start` line adds `model` (path, `trained_on`, `cv`, `sklearn`, classes, or
+`null`) and `min_confidence`.
+
+**Settings** (environment): `GUARDIAN_ML=off` (rules only),
+`GUARDIAN_MODEL` (path), `GUARDIAN_ML_MIN_CONFIDENCE` (default 0.6).
