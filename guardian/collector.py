@@ -6,7 +6,7 @@ Five come from Prometheus, two from the Kubernetes API:
     p95_s           s         p95 of http_request_duration_seconds over 1m
     err             ratio     5xx share of requests over 1m
     cpu             cores     average CPU per booking-api pod (cAdvisor)
-    mem_slope       bytes/s   steepest memory growth of a booking-api pod over 3m
+    mem_slope       bytes/s   steepest memory growth of a booking-api pod over 1m
     restart_count   count     container restarts summed over the booking-api pods
     since_deploy_s  s         now minus the aiops/deployed-at stamp (commit 19)
 
@@ -86,7 +86,10 @@ def queries(cfg: Config) -> dict[str, str]:
             f" / sum(rate(http_requests_total{{{app}}}[1m])) or vector(0)"
         ),
         "cpu": f"avg(rate(container_cpu_usage_seconds_total{{{pods}}}[1m]))",
-        "mem_slope": f"max(deriv(container_memory_working_set_bytes{{{pods}}}[3m]))",
+        # 1m window (commit 45, guide v2): a leak shows within a minute, inside the
+        # 45 s warm-up + 65 s windows of a collection run. The guardian and
+        # ml/collect.py share this query, so training and live data match.
+        "mem_slope": f"max(deriv(container_memory_working_set_bytes{{{pods}}}[1m]))",
         # Context, not one of the seven: the busiest pod. The CPU hog runs in one
         # pod, so with 3 pods the average shows about a third of it.
         "cpu_max": f"max(rate(container_cpu_usage_seconds_total{{{pods}}}[1m]))",

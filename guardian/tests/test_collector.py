@@ -91,7 +91,7 @@ def test_queries_match_the_ones_tested_on_minikube():
     assert q["err"].endswith("or vector(0)")  # 0 instead of nothing when there is no 5xx
     # Docker runtime: pod-level cAdvisor series only (docs/setup-monitoring.md)
     assert 'pod=~"booking-api-.+",container=""' in q["cpu"]
-    assert q["mem_slope"].startswith("max(deriv(container_memory_working_set_bytes{") and "[3m]" in q["mem_slope"]
+    assert q["mem_slope"].startswith("max(deriv(container_memory_working_set_bytes{") and "[1m]" in q["mem_slope"]
 
 
 def test_cadvisor_selector_is_configurable():
