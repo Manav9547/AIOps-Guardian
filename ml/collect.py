@@ -128,6 +128,15 @@ def plan(part: int, machine: str, runs_per_fault: int = 12, rush_runs: int = 6) 
             for i, (label, load, method) in enumerate(specs, 1)]
 
 
+def only(specs: list[RunSpec], numbers: set[int] | None) -> list[RunSpec]:
+    """Keep the runs with these plan numbers (1-based); the run_ids do not change."""
+    if not numbers:
+        return specs
+    if bad := sorted(n for n in numbers if not 1 <= n <= len(specs)):
+        raise ValueError(f"no run number {bad} in a plan of {len(specs)}")
+    return [s for i, s in enumerate(specs, 1) if i in numbers]
+
+
 def estimate_s(specs: Iterable[RunSpec], t: Timing, rush_s: float = 300.0, deploy_extra_s: float = 90.0) -> float:
     total = 0.0
     for s in specs:
@@ -452,9 +461,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--prom-url", help="default: $GUARDIAN_PROM_URL or the node's NodePort 30090")
     p.add_argument("--min-mem-mb", type=int, default=400)
     p.add_argument("--plan", action="store_true", help="print the plan and its duration, then exit")
+    p.add_argument("--only", type=lambda v: {int(n) for n in v.split(",")},
+                   help="run numbers to keep, e.g. 1,2,5 (the rest of the plan is skipped)")
     a = p.parse_args(argv)
 
-    specs = plan(a.part, a.machine, a.runs_per_fault)
+    specs = only(plan(a.part, a.machine, a.runs_per_fault), a.only)
     out = a.out or REPO / "ml" / "data" / f"{a.machine}-part{a.part}.csv"
     if a.plan:
         for s in specs:

@@ -10,7 +10,7 @@ import pytest
 
 from guardian.collector import Sample
 from guardian.features import FEATURES
-from ml.collect import COLUMNS, Rows, Runner, RunSpec, StopCollecting, Timing, parse_rush_start, plan, rush_label
+from ml.collect import COLUMNS, Rows, Runner, RunSpec, StopCollecting, Timing, only, parse_rush_start, plan, rush_label
 
 T0 = 1_765_000_000.0
 STAGES = [  # what rush-short.js logs
@@ -280,3 +280,12 @@ def test_a_failed_upgrade_rolls_back_before_raising(tmp_path):
     with pytest.raises(RuntimeError, match="deadline"):
         ops.deploy("leak1")
     assert calls[-1] == ["helm", "rollback", "booking", "45"]  # back to the release before
+
+
+def test_only_keeps_the_chosen_runs_with_their_ids():
+    specs = plan(1, "m")
+    kept = only(specs, {1, 2, 27})
+    assert [s.run_id for s in kept] == [specs[0].run_id, specs[1].run_id, specs[26].run_id]
+    assert only(specs, None) == specs
+    with pytest.raises(ValueError):
+        only(specs, {28})
