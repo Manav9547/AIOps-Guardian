@@ -26,6 +26,10 @@ applog.setup()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await db.connect()
+    # DEMO LEAKY RELEASE (branch demo/leak, commit 43): a "cache" that is never
+    # evicted, i.e. the memory_leak fault on from startup (~400 KB/s per pod).
+    # Never merge into main.
+    faults.set_fault("memory_leak", True)
     yield
     faults.stop_all()  # never leave a cpu_hog child spinning after shutdown
     await db.disconnect()
