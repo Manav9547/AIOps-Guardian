@@ -1,0 +1,4 @@
+# Training dependencies (commit 47). The guardian image needs the same
+# scikit-learn to load guardian/model.joblib (commits 48-49): a pickled model
+# loads reliably only with the version that saved it.
+scikit-learn==1.9.*
