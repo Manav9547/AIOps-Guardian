@@ -2,3 +2,7 @@
 # standard library; the Kubernetes API through the official client, which
 # matches the cluster's Kubernetes 1.31.
 kubernetes==31.0.*
+# Loads guardian/model.joblib (commits 48-49). ml/ trains with this same pin
+# (ml/requirements.txt): a pickled model loads reliably only with the
+# scikit-learn version that saved it.
+scikit-learn==1.9.*

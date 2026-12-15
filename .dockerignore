@@ -3,6 +3,7 @@
 *
 !app/
 !guardian/
+!ml/requirements.txt
 app/tests/
 app/Dockerfile
 guardian/tests/

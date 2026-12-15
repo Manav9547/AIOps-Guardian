@@ -105,8 +105,20 @@ ci-clean: .env ## Remove a CI build's containers and volumes (only when COMPOSE_
 
 ##@ Build and release
 
-train: ## Train and gate the ML model (commit 48)
-	$(call todo,48)
+# The gate (commit 48): the build fails if the 4-fold cross-validated accuracy
+# (ml/train.py, commit 47) is below MIN_ACCURACY. Set from the first real
+# result, 0.97 ± 0.04 on 41 runs (docs/guardian.md): 0.90 is just below the
+# worst fold (0.91). Training is seeded, so the same data and code always give
+# the same score: the gate trips only when a change to the data, the features
+# or ml/ makes the model worse. Runs in the test image (it has scikit-learn) as
+# the calling user, and writes guardian/model.joblib, which `make images` bakes
+# into the guardian image. A failed gate writes no model.
+MIN_ACCURACY ?= 0.90
+
+train: .env ## Train the ML model, fail if CV accuracy < MIN_ACCURACY; writes guardian/model.joblib (commit 48)
+	$(DEV_COMPOSE) --profile test run --rm --build --no-deps -u $$(id -u):$$(id -g) \
+		-v $(CURDIR)/guardian:/out test \
+		python -m ml.train --out /out/model.joblib --min-accuracy $(MIN_ACCURACY)
 
 images: check-docker-user ## Build app (and guardian) images tagged $(TAG) and latest
 	docker build -f app/Dockerfile \
@@ -115,6 +127,7 @@ images: check-docker-user ## Build app (and guardian) images tagged $(TAG) and l
 		--label org.opencontainers.image.source=https://github.com/Manav9547/AIOps-Guardian \
 		-t $(APP_IMAGE):$(TAG) -t $(APP_IMAGE):latest .
 ifneq ($(wildcard guardian/Dockerfile),)
+	@[ -f guardian/model.joblib ] || echo "images: no guardian/model.joblib (make train): the guardian image gets no model, rules only" >&2
 	docker build -f guardian/Dockerfile -t $(GUARD_IMAGE):$(TAG) -t $(GUARD_IMAGE):latest .
 endif
 

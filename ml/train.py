@@ -2,6 +2,7 @@
 
     python -m ml.train                  # ml/data/training.csv, or the *-part*.csv files merged
     python -m ml.train --data x.csv --out /tmp/model.joblib
+    python -m ml.train --min-accuracy 0.90     # the CI gate (commit 48)
 
 A random forest on the seven features of guardian/features.py, evaluated with
 4-fold cross-validation grouped by run (guide v2, Phase 6): every window of a
@@ -14,6 +15,10 @@ then fits the final model on all runs and saves it to guardian/model.joblib.
 The saved file is a dict: the model, the feature order it expects, the labels,
 the cross-validation result (commit 48 gates on cv["mean"]) and what it was
 trained on. *.joblib is not committed: CI builds it with `make train`.
+
+The gate (commit 48): with --min-accuracy, a cross-validated mean below it
+exits 2 and writes no model (a stale one at --out is removed), so a build can
+never bake a model that failed the gate into the guardian image.
 """
 
 from __future__ import annotations
@@ -180,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data", type=Path, nargs="+", help="CSV(s) from ml/collect.py; default ml/data/training.csv")
     p.add_argument("--out", type=Path, default=MODEL)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--min-accuracy", type=float, metavar="X",
+                   help="fail (exit 2, no model) if the cross-validated mean accuracy is below X")
     a = p.parse_args(argv)
     try:
         d = dataset(load_rows(a.data))
@@ -188,6 +195,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"train: {e}", file=sys.stderr)
         return 1
     print(report(d, cv))
+    if a.min_accuracy is not None:
+        if cv.mean < a.min_accuracy:
+            a.out.unlink(missing_ok=True)
+            print(f"\ngate: FAIL, mean accuracy {cv.mean:.3f} < target {a.min_accuracy:.3f}; no model written",
+                  file=sys.stderr)
+            return 2
+        print(f"\ngate: pass, mean accuracy {cv.mean:.3f} >= target {a.min_accuracy:.3f}")
     bundle = train(d, cv, seed=a.seed)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, a.out)

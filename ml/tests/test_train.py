@@ -123,3 +123,26 @@ def test_no_data_is_a_clear_error(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("ml.train.DATA", tmp_path)
     assert main(["--out", str(tmp_path / "m.joblib")]) == 1
     assert "no data" in capsys.readouterr().err
+
+
+# --- the CI gate (commit 48) ----------------------------------------------------------------
+
+
+def test_gate_passes_and_writes_the_model(tmp_path, capsys):
+    data = write(tmp_path / "training.csv", runs())
+    out = tmp_path / "model.joblib"
+    assert main(["--data", str(data), "--out", str(out), "--min-accuracy", "0.75"]) == 0
+    assert "gate: pass" in capsys.readouterr().out and out.exists()
+
+
+def test_gate_fails_below_target_and_leaves_no_model(tmp_path, capsys):
+    rows = runs()
+    rnd = random.Random(1)
+    for r in rows:  # labels shuffled: nothing to learn, about 1 in 6 right
+        r["label"] = rnd.choice(LABELS)
+    data = write(tmp_path / "training.csv", rows)
+    out = tmp_path / "model.joblib"
+    out.write_bytes(b"stale model from an earlier build")
+    assert main(["--data", str(data), "--out", str(out), "--min-accuracy", "0.75"]) == 2
+    assert "gate: FAIL" in capsys.readouterr().err
+    assert not out.exists()  # `make images` cannot bake it

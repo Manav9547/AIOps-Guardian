@@ -14,6 +14,12 @@ RUN /venv/bin/pip install -r /tmp/requirements.txt
 FROM build AS test
 COPY app/requirements-dev.txt /tmp/requirements-dev.txt
 RUN /venv/bin/pip install -r /tmp/requirements-dev.txt
+# Commit 48: scikit-learn (and the guardian's kubernetes client), so `make test`
+# runs ml/tests and `make train` trains in this image. ml/requirements.txt
+# includes ../guardian/requirements.txt, so both keep their folders here.
+COPY guardian/requirements.txt /tmp/req/guardian/requirements.txt
+COPY ml/requirements.txt /tmp/req/ml/requirements.txt
+RUN /venv/bin/pip install -r /tmp/req/ml/requirements.txt
 ENV PATH="/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /src
 CMD ["pytest"]
