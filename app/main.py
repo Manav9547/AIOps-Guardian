@@ -31,7 +31,7 @@ async def lifespan(_: FastAPI):
     await db.disconnect()
 
 
-app = FastAPI(title="Booking API v1.2", version=APP_VERSION, lifespan=lifespan)
+app = FastAPI(title="Booking API v1.3", version=APP_VERSION, lifespan=lifespan)
 app.include_router(admin.router)
 metrics.instrument(app)
 metrics.track_search_limiter(search_limiter)
